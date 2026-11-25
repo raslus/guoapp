@@ -43,6 +43,7 @@ import android.view.WindowManager
 import android.provider.Settings
 import androidx.annotation.ChecksSdkIntAtLeast
 import androidx.annotation.RequiresApi
+import androidx.core.content.FileProvider
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.FlutterShellArgs
 import io.flutter.plugin.common.MethodChannel
@@ -497,6 +498,43 @@ class MainActivity : FlutterActivity() {
                                 }
                             } else {
                                 result.error("invalid_url", "播放地址为空", null)
+                            }
+                        }
+                        "installUpdate" -> {
+                            val path = call.argument<String>("path")
+                            if (path.isNullOrEmpty()) {
+                                result.error("invalid_update", "更新文件路径为空", null)
+                            } else if (!File(path).isFile) {
+                                result.error("missing_update", "更新文件不存在：$path", null)
+                            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                                !packageManager.canRequestPackageInstalls()) {
+                                result.error(
+                                    "install_permission",
+                                    "请允许本应用安装未知来源的应用后重试",
+                                    null
+                                )
+                                runCatching {
+                                    startActivity(Intent(
+                                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                        Uri.parse("package:$packageName")
+                                    ))
+                                }
+                            } else {
+                                runCatching {
+                                    val uri = FileProvider.getUriForFile(
+                                        this,
+                                        "$packageName.fileprovider",
+                                        File(path)
+                                    )
+                                    startActivity(Intent(Intent.ACTION_VIEW).apply {
+                                        setDataAndType(uri, "application/vnd.android.package-archive")
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                            Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    })
+                                }.fold(
+                                    { result.success(true) },
+                                    { result.error("install_failed", "无法拉起安装程序：${it.message}", null) }
+                                )
                             }
                         }
                         "createDocument" -> {

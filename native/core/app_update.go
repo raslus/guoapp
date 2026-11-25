@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -29,6 +30,8 @@ type nativeUpdate struct {
 	Available bool   `json:"available"`
 	Version   string `json:"version,omitempty"`
 	URL       string `json:"url,omitempty"`
+	Download  string `json:"download,omitempty"`
+	Size      int64  `json:"size,omitempty"`
 }
 
 func nativeUpdateServers() []string {
@@ -50,6 +53,16 @@ func nativeReleasePrefix() string {
 }
 
 func nativeAppBuildSlug() string { return "guoapp" }
+
+// nativeUpdatePlatform 返回与服务端约定一致的平台名，用于挑选对应安装包。
+func nativeUpdatePlatform() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return "macos"
+	default:
+		return runtime.GOOS
+	}
+}
 
 func nativeAppBuildNumber(version string) (int, bool) {
 	match := nativeAppVersionPattern.FindStringSubmatch(version)
@@ -126,7 +139,7 @@ func (engine *nativeEngine) checkUpdate(ctx context.Context, version string) (na
 	var latest nativeUpdate
 	var err error
 	for _, server := range servers {
-		if latest, err = engine.fetchLatest(ctx, server); err == nil || ctx.Err() != nil {
+		if latest, err = engine.fetchLatest(ctx, server, nativeUpdatePlatform()); err == nil || ctx.Err() != nil {
 			break
 		}
 	}
@@ -147,11 +160,24 @@ func (engine *nativeEngine) checkUpdate(ctx context.Context, version string) (na
 	if !strings.HasPrefix(latest.URL, prefix) {
 		return nativeUpdate{}, errors.New("更新服务器返回的发布页不属于本项目，已忽略")
 	}
-	return nativeUpdate{Available: true, Version: latest.Version, URL: latest.URL}, nil
+	if !strings.HasPrefix(latest.Download, prefix) {
+		latest.Download, latest.Size = "", 0
+	}
+	return nativeUpdate{
+		Available: true,
+		Version:   latest.Version,
+		URL:       latest.URL,
+		Download:  latest.Download,
+		Size:      latest.Size,
+	}, nil
 }
 
-func (engine *nativeEngine) fetchLatest(ctx context.Context, server string) (nativeUpdate, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, server+"/v1/latest", nil)
+func (engine *nativeEngine) fetchLatest(ctx context.Context, server, platform string) (nativeUpdate, error) {
+	address := server + "/v1/latest"
+	if platform != "" {
+		address += "?platform=" + url.QueryEscape(platform)
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
 		return nativeUpdate{}, err
 	}

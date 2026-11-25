@@ -623,6 +623,8 @@ class NativeRepository extends AppRepository {
         ? AppUpdate(
             version: result['version'] as String,
             url: result['url'] as String,
+            download: result['download'] as String?,
+            size: (result['size'] as num?)?.toInt() ?? 0,
           )
         : null;
   }

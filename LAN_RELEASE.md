@@ -36,6 +36,7 @@ D:\_Enviroment\miniconda\python.exe scripts\build_android.py --abi arm64-v8a
 - `UPDATE_SERVER_URL` 注入 Go 核心，决定 `/v1/latest` 请求发往哪里。
 - `PROJECT_URL` 同时注入发布页前缀校验和关于页链接；服务返回的 `url`、`download` 必须落在 `http://IP:8088/releases/` 下，否则应用会忽略。
 - 两个变量都支持逗号分隔多个地址，按顺序回退；本机场景一个就够。
+- Windows 安装包依赖 Inno Setup 6：本机装在 `D:\_Enviroment\InnoSetup6`，用户 PATH 和 `INNO_SETUP_HOME` 都已指向该目录；`package_release.py` 会按 `iscc`、`INNO_SETUP_HOME`、常见安装目录顺序查找。
 
 ## 启动发布服务
 

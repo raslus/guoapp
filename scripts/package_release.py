@@ -182,6 +182,9 @@ def windows_product_name(path):
 
 def find_inno_compiler():
     candidates = [shutil.which('iscc')]
+    home = os.environ.get('INNO_SETUP_HOME', '').strip()
+    if home:
+        candidates.append(str(Path(home) / 'ISCC.exe'))
     for variable, folder in (('LOCALAPPDATA', 'Programs'), ('ProgramFiles(x86)', ''), ('ProgramFiles', '')):
         if os.environ.get(variable):
             candidates.append(str(Path(os.environ[variable]) / folder / 'Inno Setup 6' / 'ISCC.exe'))

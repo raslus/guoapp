@@ -1,0 +1,24 @@
+# ---------- 3.7) 局域网发布服务 ----------
+say "=== guoapp-release ==="
+if [ -x /etc/init.d/guoapp-release ]; then
+    /etc/init.d/guoapp-release start >/dev/null 2>&1
+    if curl -s -m 3 -o /dev/null http://127.0.0.1:8088/ 2>/dev/null; then
+        say "OK: guoapp-release 运行中 pid=$(cat /run/guoapp-release.pid 2>/dev/null)"
+    else
+        say "WARN: guoapp-release 未就绪"
+    fi
+else
+    say "WARN: /etc/init.d/guoapp-release 不存在，跳过"
+fi
+
+say "=== nginx ==="
+if [ -x /etc/init.d/nginx ]; then
+    /etc/init.d/nginx start >/dev/null 2>&1
+    if curl -s -m 3 -H 'Host: guoapp.lan' -o /dev/null http://127.0.0.1/nginx-health 2>/dev/null; then
+        say "OK: nginx 运行中（guoapp.lan → 127.0.0.1:8088）"
+    else
+        say "WARN: nginx 未就绪"
+    fi
+else
+    say "WARN: /etc/init.d/nginx 不存在，跳过"
+fi

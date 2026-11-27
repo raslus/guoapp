@@ -147,3 +147,4 @@ ipconfig /flushdns
 - 只比较构建号（`+` 后面数字），只改版本名不会提示更新。
 - 只支持 HTTP；Android 清单已开 `usesCleartextTraffic`，iOS 不适用。
 - pad4 无 systemd，服务自启依赖 pad4-boot 那一段插入逻辑；改动 pad4-boot 后记得 `bash -n` 检查语法。
+- 上游 2.0.5 起仓库带了 `linux/` 平台目录。没有创建符号链接权限的 Windows 账号（非管理员）跑 `flutter build windows` 会报 `PathNotFoundException`（为 linux 平台建 `.plugin_symlinks` 时失败）。临时把 `linux` 目录改名，构建完再改回来即可；不影响 Linux 打包本身。

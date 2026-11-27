@@ -62,7 +62,9 @@ class PictureInPicture extends ChangeNotifier {
   bool get available => switch (defaultTargetPlatform) {
     TargetPlatform.android => _supported,
     TargetPlatform.iOS => _supported && (_iosPossible || _active),
-    TargetPlatform.windows || TargetPlatform.macOS => true,
+    TargetPlatform.windows ||
+    TargetPlatform.macOS ||
+    TargetPlatform.linux => true,
     _ => false,
   };
 
@@ -71,6 +73,7 @@ class PictureInPicture extends ChangeNotifier {
   bool get window => _window;
 
   bool get active => _active || _ios && _pending;
+  bool get systemWindowActive => _active;
 
   Future<void> _status() async {
     try {

@@ -65,6 +65,7 @@ type LibraryDrama struct {
 }
 
 type nativeInput struct {
+	Message         string                  `json:"message"`
 	SystemProxy     nativeSystemProxy       `json:"systemProxy"`
 	Settings        nativeResourceSettings  `json:"settings"`
 	JobIDs          []string                `json:"jobIds"`
@@ -362,6 +363,14 @@ func nativeDispatch(input nativeInput) (any, error) {
 		ctx = work
 	}
 	switch input.Action {
+	case "recordVideoDiagnostic":
+		if engine.downloader == nil || engine.downloader.diagnostics == nil {
+			return true, nil
+		}
+		message := Truncate(redactErrorString(input.Message), 4096)
+		return true, engine.downloader.diagnostics.write(diagnosticEvent{
+			Event: "video.decoder", Level: "info", Message: message,
+		})
 	case "updateSystemProxy":
 		return true, engine.updateSystemProxy(input.SystemProxy)
 	case "resourceSettings":
@@ -392,6 +401,8 @@ func nativeDispatch(input nativeInput) (any, error) {
 		return engine.installModule(input.Token)
 	case "uninstallModule":
 		return engine.uninstallModule(input.Source)
+	case "updateBundledModules":
+		return engine.updateBundledModules(ctx)
 	case "sourceDevices":
 		return engine.sourceDevices(ctx, nativeActionSource(input), input.Command == "register")
 	case "soraniAccount", "sourceAccount":
@@ -465,6 +476,8 @@ func nativeDispatch(input nativeInput) (any, error) {
 		return engine.nativeMetadata(ctx, input.Drama)
 	case "followCheck":
 		return engine.nativeFollowCheck(ctx, input.Drama)
+	case "followSeasons":
+		return engine.nativeFollowSeasons(ctx, input.Drama)
 	case "resolve", "fallback":
 		playback, finish, err := engine.nativeBeginPlayback(ctx, input.Sequence)
 		if err != nil {

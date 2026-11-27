@@ -5,6 +5,7 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
+import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 
@@ -31,6 +32,15 @@ String _nativeRequest(String body) {
   final DynamicLibrary library;
   if (Platform.isAndroid) {
     library = DynamicLibrary.open('libduanju_core.so');
+  } else if (Platform.isLinux) {
+    final bundled = path.join(
+      path.dirname(Platform.resolvedExecutable),
+      'lib',
+      'libduanju_core.so',
+    );
+    library = DynamicLibrary.open(
+      File(bundled).existsSync() ? bundled : 'libduanju_core.so',
+    );
   } else if (Platform.isWindows) {
     library = DynamicLibrary.open(
       path.join(path.dirname(Platform.resolvedExecutable), 'duanju_core.dll'),
@@ -38,7 +48,7 @@ String _nativeRequest(String body) {
   } else if (Platform.isIOS || Platform.isMacOS) {
     library = DynamicLibrary.process();
   } else {
-    throw UnsupportedError('当前支持 Android、iOS、Windows 和 macOS');
+    throw UnsupportedError('当前支持 Android、iOS、Windows、macOS 和 Linux');
   }
   final request = library.lookupFunction<_NativeRequest, _DartRequest>(
     'DuanjuRequest',
@@ -117,6 +127,10 @@ class AppFailure implements Exception {
 }
 
 abstract class AppRepository {
+  Future<void> recordVideoDiagnostic(String message) async {
+    DiaryService.add('[Video] $message');
+  }
+
   Future<ResourceSettings> resourceSettings() async => const ResourceSettings();
   Future<ResourceSettings> saveResourceSettings(
     ResourceSettings settings,
@@ -151,6 +165,7 @@ abstract class AppRepository {
   Future<Drama?> supplementMetadata(Drama drama) async => null;
   Future<List<DramaSeason>> seasons(Drama drama) async => const [];
   Future<Drama> followCheck(Drama drama) async => (await detail(drama)).drama;
+  Future<List<DramaSeason>> followSeasons(Drama drama) async => seasons(drama);
   Future<CatalogPage> recommendations(
     String source,
     String genre, {
@@ -180,6 +195,7 @@ abstract class AppRepository {
       throw AppFailure('当前环境不支持安装模块');
   Future<void> uninstallModule(String id) async =>
       throw AppFailure('当前环境不支持卸载模块');
+  Future<bool> updateBundledModules() async => false;
   Map<String, int> missingSourceDownloads() => const {};
   Future<List<String>> suggestions(String source, String query) async =>
       const [];
@@ -477,6 +493,19 @@ class NativeRepository extends AppRepository {
   }
 
   @override
+  Future<List<DramaSeason>> followSeasons(Drama drama) async {
+    _authorize(drama.source);
+    final result = await _call({
+      'action': 'followSeasons',
+      'drama': drama.toJson(),
+    });
+    return [
+      for (final row in result['items'] as List? ?? const [])
+        DramaSeason.fromJson(Map<String, dynamic>.from(row as Map)),
+    ];
+  }
+
+  @override
   bool get supportsSourceManagement => true;
 
   @override
@@ -701,6 +730,7 @@ class NativeRepository extends AppRepository {
             'cancelPlayback',
             'cancelRead',
             'updateSystemProxy',
+            'recordVideoDiagnostic',
           }.contains(action) ||
           action == 'workLease' && input['command'] == 'end' ||
           action == 'finishConversion' ||
@@ -823,6 +853,7 @@ class NativeRepository extends AppRepository {
               'detail',
               'seasons',
               'followCheck',
+              'followSeasons',
               'resolve',
               'fallback',
             }.contains(input['action'])
@@ -905,6 +936,16 @@ class NativeRepository extends AppRepository {
   }
 
   @override
+  Future<bool> updateBundledModules() async {
+    final result = await _call({'action': 'updateBundledModules'});
+    if (result['updated'] == true) {
+      _installSources(result['sources']);
+      return true;
+    }
+    return false;
+  }
+
+  @override
   Map<String, int> missingSourceDownloads() {
     final counts = <String, int>{};
     for (final job in _downloadCache.$2) {
@@ -914,6 +955,17 @@ class NativeRepository extends AppRepository {
       }
     }
     return counts;
+  }
+
+  @override
+  Future<void> recordVideoDiagnostic(String message) async {
+    debugPrint('[Diary] [Video] $message');
+    try {
+      await _call({'action': 'recordVideoDiagnostic', 'message': message});
+    } catch (_) {
+      DiaryService.add('[Video] $message');
+      DiaryService.add('[Video] 写入诊断文件失败');
+    }
   }
 
   @override

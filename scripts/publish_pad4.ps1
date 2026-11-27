@@ -40,5 +40,8 @@ foreach ($job in $jobs) {
     if ($LASTEXITCODE -ne 0) { throw "上传失败：$($job.Src)" }
 }
 
-Write-Host "远端当前版本："
-& ssh.exe $SshHost "curl -s -m 5 'http://127.0.0.1:8088/v1/latest?platform=windows'; echo; curl -s -m 5 'http://127.0.0.1:8088/v1/latest?platform=android'"
+Write-Host '远端当前版本：'
+foreach ($platform in 'windows', 'android') {
+    $payload = 'curl -s -m 5 "http://127.0.0.1:8088/v1/latest?platform=' + $platform + '"'
+    & ssh.exe $SshHost $payload
+}

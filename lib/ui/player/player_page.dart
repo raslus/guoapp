@@ -3,9 +3,11 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../app_language.dart';
 import '../../local_store.dart';
 import '../../desktop_player_bindings.dart';
 import '../../models.dart';
+import '../../picture_in_picture.dart';
 import '../../playback_session.dart';
 import '../app_scope.dart';
 import '../downloads/download_actions.dart';
@@ -52,6 +54,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   int? _seekEpisode;
   late final _inputs = PlayerInputController(
     session: () => _playback,
+    scope: PlayerInputScope.video,
     onFullscreen: () => unawaited(_toggleFullscreen()),
     onHint: _say,
   );
@@ -67,11 +70,13 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    HardwareKeyboard.instance.addHandler(_key);
   }
 
   @override
   void dispose() {
-    if (_seekKey != null) _playback.endBoost();
+    HardwareKeyboard.instance.removeHandler(_key);
+    _cancelSeekBoost();
     WidgetsBinding.instance.removeObserver(this);
     _hintTimer?.cancel();
     _hint.dispose();
@@ -86,6 +91,14 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _playback.setForeground(playerVisible(state));
+    if (state != AppLifecycleState.resumed) _cancelSeekBoost();
+  }
+
+  void _cancelSeekBoost() {
+    if (_seekKey == null) return;
+    _seekKey = null;
+    _seekEpisode = null;
+    _playback.endBoost();
   }
 
   bool get _canDownload =>
@@ -97,7 +110,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   Future<void> _setFullScreen(bool value) => setWindowFullScreen(value);
 
   Future<void> _toggleFullscreen() async {
-    if (_playback.locked) return _say('已锁定，点屏幕显示锁图标');
+    if (_playback.locked) return _say(tr('已锁定，点屏幕显示锁图标'));
     if (widget.padFullscreen case final pad?) {
       pad.value = !pad.value;
       _focus.requestFocus();
@@ -120,7 +133,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
 
   void _back() {
     if (_playback.locked) {
-      _say('已锁定，点屏幕显示锁图标');
+      _say(tr('已锁定，点屏幕显示锁图标'));
     } else if (_fullscreen) {
       unawaited(_toggleFullscreen());
     } else if (_selecting) {
@@ -169,21 +182,26 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   void _seek(int seconds) {
     final target = _playback.seekBy(seconds);
     if (target == null) return;
-    _say('${seconds > 0 ? '快进至' : '后退至'} ${formatClock(target)}');
+    _say(
+      seconds > 0
+          ? tr('快进至 {0}', [formatClock(target)])
+          : tr('后退至 {0}', [formatClock(target)]),
+    );
   }
 
   void _volume(double volume) =>
-      _say(volume == 0 ? '已静音' : '音量 ${volume.round()}%');
+      _say(volume == 0 ? tr('已静音') : tr('音量 {0}%', [volume.round()]));
 
   void _episode(int direction) {
     final target = _playback.index + direction;
-    if (target < 0) return _say('已经是第一集');
-    if (target >= _episodes.length) return _say('已经是最后一集');
+    if (target < 0) return _say(tr('已经是第一集'));
+    if (target >= _episodes.length) return _say(tr('已经是最后一集'));
     unawaited(_playback.play(target));
-    _say('第 ${_episodes[target].number} 集');
+    _say(tr('第 {0} 集', [_episodes[target].number]));
   }
 
-  KeyEventResult _key(FocusNode _, KeyEvent event) {
+  bool _key(KeyEvent event) {
+    if (!mounted) return false;
     final key = event.logicalKey;
     final down = event is KeyDownEvent;
     final repeat = down || event is KeyRepeatEvent;
@@ -192,34 +210,33 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       final sameEpisode = _seekEpisode == _playback.index;
       _seekEpisode = null;
       if (!_playback.endBoost() && sameEpisode) _seek(5);
-      return KeyEventResult.handled;
+      PlayerKeyClaim.claim(event);
+      return true;
+    }
+    if (PlayerKeyClaim.isClaimed(event) ||
+        PictureInPicture.instance.shown ||
+        ModalRoute.of(context)?.isCurrent == false ||
+        focusedTextField() != null) {
+      return false;
     }
     final keyboard = HardwareKeyboard.instance;
-    if (ModalRoute.of(context)?.isCurrent == false) {
-      return KeyEventResult.ignored;
-    }
     if (key == LogicalKeyboardKey.escape &&
         !keyboard.isAltPressed &&
         !keyboard.isControlPressed &&
         !keyboard.isMetaPressed &&
         !keyboard.isShiftPressed) {
       if (down) _back();
-      return KeyEventResult.handled;
+      PlayerKeyClaim.claim(event);
+      return true;
     }
-    final action = _inputs.bindings.resolve(event, PlayerInputScope.video);
-    if (action == PlayerInputAction.fullscreen &&
-        key == LogicalKeyboardKey.f11 &&
-        !_inputs.bindings.keys.containsKey(PlayerInputAction.fullscreen)) {
-      if (down) unawaited(_toggleFullscreen());
-      return KeyEventResult.handled;
-    }
-    if (!_focus.hasPrimaryFocus) return KeyEventResult.ignored;
+    final action = _inputs.bindings.resolveKey(event, PlayerInputScope.video);
     if (_playback.locked) {
-      if (action == PlayerInputAction.fullscreen && down) {
-        unawaited(_toggleFullscreen());
-        return KeyEventResult.handled;
+      if (action == PlayerInputAction.fullscreen) {
+        if (down) unawaited(_toggleFullscreen());
+        PlayerKeyClaim.claim(event);
+        return true;
       }
-      return KeyEventResult.ignored;
+      return false;
     }
     switch (action) {
       case PlayerInputAction.fullscreen:
@@ -245,9 +262,10 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       case PlayerInputAction.previousEpisode:
         if (down) _episode(-1);
       default:
-        return KeyEventResult.ignored;
+        return false;
     }
-    return KeyEventResult.handled;
+    PlayerKeyClaim.claim(event);
+    return true;
   }
 
   @override
@@ -275,8 +293,8 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
             wide: _wide,
             onFullscreen: () => unawaited(_toggleFullscreen()),
             onWide: _toggleWide,
-            onVolume: (delta) => _volume(_playback.changeVolume(delta)),
             onWheel: (event) => _inputs.wheel(event, context),
+            onPointerDown: (event) => _inputs.pointerDown(event, context),
             onMiniWindow: widget.onMiniWindow,
             onSurface: _focus.requestFocus,
             onSay: _say,
@@ -290,50 +308,41 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) _back();
       },
-      child: KeyboardControls(
-        child: Focus(
-          focusNode: _focus,
-          autofocus: true,
-          onKeyEvent: _key,
-          onFocusChange: (focused) {
-            if (!focused && _seekKey != null) {
-              _seekKey = null;
-              _playback.endBoost();
-            }
-          },
-          child: Scaffold(
-            backgroundColor: _filled ? Colors.black : theme.colorScheme.surface,
-            body: _filled
-                ? SafeArea(child: surface)
-                : SafeArea(
-                    child: ListenableBuilder(
-                      listenable: _playback,
-                      builder: (context, _) => Column(
-                        children: [
-                          _header(),
-                          Expanded(
-                            child: Padding(
-                              padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                              child: Row(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                                  Expanded(child: surface),
-                                  if (panel) ...[
-                                    const SizedBox(width: 16),
-                                    SizedBox(
-                                      width: _panelWidth,
-                                      child: _panel(),
-                                    ),
-                                  ],
+      child: Focus(
+        focusNode: _focus,
+        autofocus: true,
+        child: Scaffold(
+          backgroundColor: _filled ? Colors.black : theme.colorScheme.surface,
+          body: _filled
+              ? SafeArea(child: surface)
+              : SafeArea(
+                  child: ListenableBuilder(
+                    listenable: _playback,
+                    builder: (context, _) => Column(
+                      children: [
+                        _header(),
+                        Expanded(
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Expanded(child: surface),
+                                if (panel) ...[
+                                  const SizedBox(width: 16),
+                                  SizedBox(
+                                    width: _panelWidth,
+                                    child: _panel(),
+                                  ),
                                 ],
-                              ),
+                              ],
                             ),
                           ),
-                        ],
-                      ),
+                        ),
+                      ],
                     ),
                   ),
-          ),
+                ),
         ),
       ),
     );
@@ -366,10 +375,10 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
             ),
             if (_selecting) ...[
               Text(
-                '已选 ${_selected.length} 集',
+                tr('已选 {0} 集', [_selected.length]),
                 style: TextStyle(fontSize: 14, color: colors.onSurfaceVariant),
               ),
-              TextButton(onPressed: _endSelection, child: const Text('取消')),
+              TextButton(onPressed: _endSelection, child: Text(tr('取消'))),
               TextButton(
                 onPressed: () => setState(() {
                   _selected.length == _episodes.length
@@ -379,13 +388,13 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
                         );
                 }),
                 child: Text(
-                  _selected.length == _episodes.length ? '取消全选' : '全选',
+                  _selected.length == _episodes.length ? tr('取消全选') : tr('全选'),
                 ),
               ),
               FilledButton.icon(
                 onPressed: _selected.isEmpty ? null : _download,
                 icon: const Icon(Icons.download_rounded, size: 18),
-                label: const Text('下载'),
+                label: Text(tr('下载')),
               ),
             ] else ...[
               FollowPill(
@@ -395,7 +404,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
                 onToggled: _focus.requestFocus,
               ),
               Semantics(
-                label: '下载选集',
+                label: tr('下载选集'),
                 button: true,
                 excludeSemantics: true,
                 child: IconButton(
@@ -430,6 +439,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     onSelectionChanged: () => setState(() {}),
     onPick: (index) {
       if (index != _playback.index) unawaited(_playback.play(index));
+      _focus.requestFocus();
     },
   );
 }

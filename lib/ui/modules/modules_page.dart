@@ -6,16 +6,18 @@ import 'package:flutter/services.dart';
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 
+import '../../app_language.dart';
 import '../../core_bridge.dart';
 import '../../lan_module_server.dart';
 import '../../local_store.dart';
 import '../../models.dart';
+import '../../source_account.dart';
 import '../../source_modules.dart';
 import '../app_scope.dart';
 import '../settings/settings_rows.dart';
 import 'lan_transfer_dialog.dart';
 import 'module_install.dart';
-import '../settings/sorani_account_view.dart';
+import '../settings/source_account_view.dart';
 import '../widgets/bar_button.dart';
 import '../widgets/focus_ring.dart';
 import '../widgets/form_text_field.dart';
@@ -48,10 +50,10 @@ Map<String, String> _missingSources(
     ...downloads.keys,
   }.toList()..sort();
   String describe(String source) => [
-    if (records.follows[source] case final count?) '追剧 $count 部',
-    if (records.history[source] case final count?) '观看记录 $count 条',
-    if (downloads[source] case final count?) '下载 $count 集',
-  ].join('，');
+    if (records.follows[source] case final count?) tr('追剧 {0} 部', [count]),
+    if (records.history[source] case final count?) tr('观看记录 {0} 条', [count]),
+    if (downloads[source] case final count?) tr('下载 {0} 集', [count]),
+  ].join(tr('，'));
   return {for (final source in sources) source: describe(source)};
 }
 
@@ -60,7 +62,7 @@ List<SourceModule> _arranged(List<SourceModule> modules, List<String> order) {
   return [for (final id in order) ?byId.remove(id), ...byId.values];
 }
 
-const _tabLabels = ['已安装', '在线仓库', '内置', '手动'];
+List<String> get _tabLabels => [tr('已安装'), tr('在线仓库'), tr('内置'), tr('手动')];
 
 class _ModulesPageState extends State<ModulesPage>
     with SingleTickerProviderStateMixin {
@@ -72,6 +74,7 @@ class _ModulesPageState extends State<ModulesPage>
   ModuleStore? _index;
   String? _indexError;
   bool _busy = false;
+  var _revision = 0;
   final _groupsScope = FocusScopeNode(
     debugLabel: 'modules-groups',
     traversalEdgeBehavior: TraversalEdgeBehavior.parentScope,
@@ -120,6 +123,7 @@ class _ModulesPageState extends State<ModulesPage>
         setState(() {
           _modules = modules;
           _error = null;
+          _revision++;
         });
       }
     } catch (failure) {
@@ -177,7 +181,7 @@ class _ModulesPageState extends State<ModulesPage>
       builder: (_) => _ModuleDialog(module: module, install: true),
     );
     if (accepted != true) return;
-    _show(await _applyInstall(module) ?? '${module.name} 已安装');
+    _show(await _applyInstall(module) ?? tr('{0} 已安装', [module.name]));
   }
 
   Future<String?> _applyInstall(SourceModule module) =>
@@ -188,8 +192,8 @@ class _ModulesPageState extends State<ModulesPage>
       context: context,
       builder: (_) => BatchInstallDialog(
         entries: entries,
-        title: '安装 ${entries.length} 个站源？',
-        message: '这些站源会逐个安装并启用。',
+        title: tr('安装 {0} 个站源？', [entries.length]),
+        message: tr('这些站源会逐个安装并启用。'),
       ),
     );
     if (accepted != true) return;
@@ -218,7 +222,7 @@ class _ModulesPageState extends State<ModulesPage>
       );
     } on PlatformException catch (error) {
       if (error.code == 'explorer_not_found') {
-        throw AppFailure('当前设备没有系统文件管理器，请使用「局域网传输安装」或「输入下载地址」');
+        throw AppFailure(tr('当前设备没有系统文件管理器，请使用「局域网传输安装」或「输入下载地址」'));
       }
       rethrow;
     }
@@ -227,7 +231,7 @@ class _ModulesPageState extends State<ModulesPage>
     if (location == null) {
       final size = await file.length();
       if (size == null || size > 8 * 1024 * 1024) {
-        throw AppFailure('安装包过大或无法读取');
+        throw AppFailure(tr('安装包过大或无法读取'));
       }
       location = path.join(
         (await getApplicationCacheDirectory()).path,
@@ -276,22 +280,22 @@ class _ModulesPageState extends State<ModulesPage>
     final accepted = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: Text('卸载 ${module.name}？'),
-        content: const Text('该站源的追剧、观看记录和已下载视频会保留，但在重新安装前不再显示，正在下载的集会暂停。'),
+        title: Text(tr('卸载 {0}？', [module.name])),
+        content: Text(tr('该站源的追剧、观看记录和已下载视频会保留，但在重新安装前不再显示，正在下载的集会暂停。')),
         actions: [
           FocusRing(
             radius: 20,
             child: TextButton(
               autofocus: true,
               onPressed: () => Navigator.pop(context, false),
-              child: const Text('取消'),
+              child: Text(tr('取消')),
             ),
           ),
           FocusRing(
             radius: 20,
             child: FilledButton(
               onPressed: () => Navigator.pop(context, true),
-              child: const Text('卸载'),
+              child: Text(tr('卸载')),
             ),
           ),
         ],
@@ -305,7 +309,7 @@ class _ModulesPageState extends State<ModulesPage>
       await _repository.controlDownloads('pauseSource', id: module.id);
     }
     await _repository.uninstallModule(module.id);
-    _show('${module.name} 已卸载');
+    _show(tr('{0} 已卸载', [module.name]));
   });
 
   Future<void> _toggle(SourceModule module, bool value) {
@@ -429,11 +433,13 @@ class _ModulesPageState extends State<ModulesPage>
       }
     }
     Widget card(SourceModule module) => _InstalledCard(
+      key: ValueKey(module.id),
       module: module,
       update: _updateFor(module, latest[module.id]),
       enabled: _store.sourceEnabled(module.id),
       onToggle: _toggleFor(module),
       admin: _store.profile.admin,
+      revision: _revision,
       onDetails: AppScope.of(context).television
           ? () => _menu(module, _updateFor(module, latest[module.id]))
           : () => _details(module),
@@ -453,7 +459,7 @@ class _ModulesPageState extends State<ModulesPage>
       if (modules == null && _error == null)
         const _Loading()
       else if (modules != null && modules.isEmpty)
-        const _Note('还没有安装模块。站源以模块的形式提供，可以从在线仓库、内置或手动安装。')
+        _Note(tr('还没有安装模块。站源以模块的形式提供，可以从在线仓库、内置或手动安装。'))
       else if (modules != null)
         for (final module in modules) card(module),
     ]);
@@ -484,8 +490,8 @@ class _ModulesPageState extends State<ModulesPage>
           children: [
             SettingsTile(
               icon: Icons.download_rounded,
-              title: '安装全部站源',
-              subtitle: '在线仓库里还有 ${entries.length} 个未安装',
+              title: tr('安装全部站源'),
+              subtitle: tr('在线仓库里还有 {0} 个未安装', [entries.length]),
               enabled: enabled,
               onTap: enabled ? () => _installAll(entries) : null,
             ),
@@ -496,9 +502,9 @@ class _ModulesPageState extends State<ModulesPage>
       else if (_index == null || _modules == null)
         const _Loading()
       else if (listed.isEmpty && warning.isEmpty)
-        _Note(bundled ? '这个安装包没有内置模块。' : '仓库里还没有模块。')
+        _Note(bundled ? tr('这个安装包没有内置模块。') : tr('仓库里还没有模块。'))
       else if (entries.isEmpty && listed.isNotEmpty)
-        _Note(bundled ? '内置模块都已安装。' : '仓库里的模块都已安装。')
+        _Note(bundled ? tr('内置模块都已安装。') : tr('仓库里的模块都已安装。'))
       else
         for (final entry in entries)
           _IndexCard(
@@ -515,7 +521,7 @@ class _ModulesPageState extends State<ModulesPage>
       GroupCard(
         children: [
           SettingsTile(
-            title: '选择本地文件',
+            title: tr('选择本地文件'),
             enabled: enabled,
             onTap: enabled ? _installFile : null,
           ),
@@ -524,7 +530,7 @@ class _ModulesPageState extends State<ModulesPage>
       GroupCard(
         children: [
           SettingsTile(
-            title: '输入下载地址',
+            title: tr('输入下载地址'),
             enabled: enabled,
             onTap: enabled ? _installAddress : null,
           ),
@@ -533,8 +539,8 @@ class _ModulesPageState extends State<ModulesPage>
       GroupCard(
         children: [
           SettingsTile(
-            title: '局域网传输安装',
-            subtitle: '同一局域网下扫码发送地址或上传 .zip 安装包',
+            title: tr('局域网传输安装'),
+            subtitle: tr('同一局域网下扫码发送地址或上传 .zip 安装包'),
             enabled: enabled,
             onTap: enabled ? _installLan : null,
           ),
@@ -546,7 +552,7 @@ class _ModulesPageState extends State<ModulesPage>
   Widget? _refreshButton() => _tabs.index == 1
       ? BarButton(
           icon: Icons.refresh_rounded,
-          tooltip: '刷新',
+          tooltip: tr('刷新'),
           onPressed: _index == null && _indexError == null ? null : _loadIndex,
         )
       : null;
@@ -637,7 +643,7 @@ class _ModulesPageState extends State<ModulesPage>
             child: Padding(
               padding: const EdgeInsets.only(left: 8),
               child: Text(
-                '模块',
+                tr('模块'),
                 style: Theme.of(context).textTheme.headlineSmall?.copyWith(
                   fontSize: 22,
                   fontWeight: FontWeight.w800,
@@ -749,7 +755,7 @@ class _ModulesPageState extends State<ModulesPage>
         ? _television()
         : Scaffold(
             appBar: AppBar(
-              title: const Text('模块'),
+              title: Text(tr('模块')),
               actions: [?_refreshButton(), const SizedBox(width: 8)],
               bottom: PreferredSize(
                 preferredSize: const Size.fromHeight(48),
@@ -808,8 +814,11 @@ class _ModuleCard extends StatelessWidget {
           child: _ModuleTitle(name, adult: adult),
         ),
         const SizedBox(height: 2),
-        Text('版本：${version.isEmpty ? '未标注' : version}', style: meta),
-        Text('标识：$id', style: meta),
+        Text(
+          tr('版本：{0}', [version.isEmpty ? tr('未标注') : version]),
+          style: meta,
+        ),
+        Text(tr('标识：{0}', [id]), style: meta),
         if (body.isNotEmpty) ...[const SizedBox(height: 6), ...body],
       ],
     );
@@ -897,11 +906,13 @@ ButtonStyle _cardButton(ColorScheme colors, {bool primary = false}) =>
 
 class _InstalledCard extends StatelessWidget {
   const _InstalledCard({
+    super.key,
     required this.module,
     required this.update,
     required this.enabled,
     required this.onToggle,
     required this.admin,
+    required this.revision,
     required this.onDetails,
     required this.onUpdate,
     required this.onUninstall,
@@ -911,6 +922,7 @@ class _InstalledCard extends StatelessWidget {
   final bool enabled;
   final ValueChanged<bool>? onToggle;
   final bool admin;
+  final int revision;
   final VoidCallback onDetails;
   final VoidCallback? onUpdate;
   final VoidCallback? onUninstall;
@@ -931,7 +943,7 @@ class _InstalledCard extends StatelessWidget {
           if (module.description.isNotEmpty) Text(module.description),
           if (update case final update?)
             Text(
-              '可更新到 ${update.version}',
+              tr('可更新到 {0}', [update.version]),
               style: TextStyle(color: colors.primary),
             ),
         ],
@@ -944,8 +956,15 @@ class _InstalledCard extends StatelessWidget {
             ),
       onTap: onDetails,
       leading: [
-        if (!television && module.id == 'sorani' && soraniAccountAvailable())
-          SoraniAccountButton(admin: admin, style: _cardButton(colors)),
+        if (!television && sourceAccountAvailable(module.id))
+          SourceAccountButton(
+            key: ValueKey(module.id),
+            source: module.id,
+            sourceName: module.name,
+            admin: admin,
+            revision: revision,
+            style: _cardButton(colors),
+          ),
       ],
       actions: television
           ? const []
@@ -957,14 +976,14 @@ class _InstalledCard extends StatelessWidget {
                     style: _cardButton(colors, primary: true),
                     onPressed: onUpdate,
                     icon: const Icon(Icons.cloud_upload_outlined),
-                    label: const Text('更新'),
+                    label: Text(tr('更新')),
                   ),
                 ),
                 FocusRing(
                   radius: 20,
                   child: IconButton.filledTonal(
                     visualDensity: VisualDensity.compact,
-                    tooltip: '卸载',
+                    tooltip: tr('卸载'),
                     onPressed: onUninstall,
                     icon: const Icon(Icons.delete_outline_rounded),
                   ),
@@ -976,7 +995,7 @@ class _InstalledCard extends StatelessWidget {
                     style: _cardButton(colors),
                     onPressed: onUninstall,
                     icon: const Icon(Icons.delete_outline_rounded),
-                    label: const Text('卸载'),
+                    label: Text(tr('卸载')),
                   ),
                 ),
             ],
@@ -1006,7 +1025,10 @@ class _IndexCard extends StatelessWidget {
       body: [
         if (entry.description.isNotEmpty) Text(entry.description),
         if (records != null)
-          Text('待恢复：$records', style: TextStyle(color: colors.primary)),
+          Text(
+            tr('待恢复：{0}', [records]),
+            style: TextStyle(color: colors.primary),
+          ),
       ],
       trailing: FocusRing(
         radius: 20,
@@ -1014,7 +1036,7 @@ class _IndexCard extends StatelessWidget {
           style: _cardButton(colors, primary: true),
           onPressed: onInstall,
           icon: const Icon(Icons.download_rounded),
-          label: const Text('安装'),
+          label: Text(tr('安装')),
         ),
       ),
     );
@@ -1042,7 +1064,7 @@ class _ModuleTitle extends StatelessWidget {
             borderRadius: BorderRadius.circular(6),
           ),
           child: Text(
-            '限制级',
+            tr('限制级'),
             style: theme.textTheme.labelSmall?.copyWith(
               color: colors.onErrorContainer,
               fontWeight: FontWeight.w600,
@@ -1058,25 +1080,25 @@ List<(String, String, int)> _moduleFacts(
   SourceModule module, {
   required bool install,
 }) {
-  final version = module.version.isEmpty ? '未标注' : module.version;
+  final version = module.version.isEmpty ? tr('未标注') : module.version;
   return [
     (
-      '版本',
+      tr('版本'),
       install && module.installed
-          ? '${module.previous.isEmpty ? '未标注' : module.previous} → $version'
+          ? '${module.previous.isEmpty ? tr('未标注') : module.previous} → $version'
           : version,
       1,
     ),
-    ('标识', module.id, 1),
-    ('内容分级', module.adult ? '限制级' : '非限制级', 1),
-    ('可访问的域名', module.hosts.isEmpty ? '无' : module.hosts.join('\n'), 1),
+    (tr('标识'), module.id, 1),
+    (tr('内容分级'), module.adult ? tr('限制级') : tr('非限制级'), 1),
+    (tr('可访问的域名'), module.hosts.isEmpty ? tr('无') : module.hosts.join('\n'), 1),
     (
-      '提供的功能',
+      tr('提供的功能'),
       [
-        '目录、详情和播放',
+        tr('目录、详情和播放'),
         for (final name in module.capabilities)
           moduleCapabilityNames[name] ?? name,
-      ].join('、'),
+      ].join(tr('、')),
       2,
     ),
   ];
@@ -1278,8 +1300,8 @@ class _ModuleDialog extends StatelessWidget {
       !install
           ? module.name
           : module.installed
-          ? '更新 ${module.name}？'
-          : '安装 ${module.name}？',
+          ? tr('更新 {0}？', [module.name])
+          : tr('安装 {0}？', [module.name]),
     ),
     content: _ModuleDetails(module: module, install: install),
     actions: [
@@ -1289,14 +1311,14 @@ class _ModuleDialog extends StatelessWidget {
           child: TextButton(
             autofocus: true,
             onPressed: () => Navigator.pop(context, false),
-            child: const Text('取消'),
+            child: Text(tr('取消')),
           ),
         ),
         FocusRing(
           radius: 20,
           child: FilledButton(
             onPressed: () => Navigator.pop(context, true),
-            child: Text(module.installed ? '更新' : '安装'),
+            child: Text(module.installed ? tr('更新') : tr('安装')),
           ),
         ),
       ] else
@@ -1305,7 +1327,7 @@ class _ModuleDialog extends StatelessWidget {
           child: TextButton(
             autofocus: true,
             onPressed: () => Navigator.pop(context),
-            child: const Text('关闭'),
+            child: Text(tr('关闭')),
           ),
         ),
     ],
@@ -1344,21 +1366,25 @@ class _ModuleMenu extends StatelessWidget {
             Text(module.error, style: TextStyle(color: colors.error)),
           if (update case final update?)
             Text(
-              '可更新到 ${update.version}',
+              tr('可更新到 {0}', [update.version]),
               style: TextStyle(color: colors.primary),
             ),
         ],
       ),
       actions: [
-        if (module.id == 'sorani' && soraniAccountAvailable())
-          SoraniAccountButton(admin: admin),
+        if (sourceAccountAvailable(module.id))
+          SourceAccountButton(
+            source: module.id,
+            sourceName: module.name,
+            admin: admin,
+          ),
         if (update != null)
           FocusRing(
             radius: 20,
             child: FilledButton.tonalIcon(
               onPressed: onUpdate,
               icon: const Icon(Icons.cloud_upload_outlined),
-              label: const Text('更新'),
+              label: Text(tr('更新')),
             ),
           ),
         FocusRing(
@@ -1367,7 +1393,7 @@ class _ModuleMenu extends StatelessWidget {
             autofocus: toggle == null,
             onPressed: onUninstall,
             icon: const Icon(Icons.delete_outline_rounded),
-            label: const Text('卸载'),
+            label: Text(tr('卸载')),
           ),
         ),
         FocusRing(
@@ -1380,7 +1406,7 @@ class _ModuleMenu extends StatelessWidget {
                   ? Icons.block_rounded
                   : Icons.check_circle_outline_rounded,
             ),
-            label: Text(enabled ? '禁用' : '启用'),
+            label: Text(enabled ? tr('禁用') : tr('启用')),
           ),
         ),
       ],
@@ -1408,7 +1434,7 @@ class _AddressDialogState extends State<_AddressDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
-    title: const Text('从地址安装'),
+    title: Text(tr('从地址安装')),
     content: FormTextField(
       controller: _controller,
       autofocus: true,
@@ -1421,12 +1447,12 @@ class _AddressDialogState extends State<_AddressDialog> {
         radius: 20,
         child: TextButton(
           onPressed: () => Navigator.pop(context),
-          child: const Text('取消'),
+          child: Text(tr('取消')),
         ),
       ),
       FocusRing(
         radius: 20,
-        child: FilledButton(onPressed: _submit, child: const Text('下一步')),
+        child: FilledButton(onPressed: _submit, child: Text(tr('下一步'))),
       ),
     ],
   );

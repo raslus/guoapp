@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 import 'dart:ui' show Size;
 
+import 'app_language.dart';
 import 'catalog_sort.dart';
 import 'desktop_player_bindings.dart';
 
@@ -14,23 +15,20 @@ const danmakuColors = [
   0xFF8CF08C,
 ];
 
-enum TelevisionDecoder {
-  optimized,
-  hardware,
-  software,
-  hardwareSwapUv,
-  hardwareDirect,
-}
+enum AndroidPlayerEngine { exoplayer, mpv }
+
+enum TelevisionDecoder { optimized, hardware, software, hardwareDirect }
 
 enum DanmakuCoverage {
   quarter(.25, '顶部四分之一'),
   half(.5, '顶部一半'),
   full(1, '全部');
 
-  const DanmakuCoverage(this.fraction, this.label);
+  const DanmakuCoverage(this.fraction, this._label);
 
   final double fraction;
-  final String label;
+  final String _label;
+  String get label => tr(_label);
 }
 
 enum DanmakuMerge {
@@ -39,10 +37,11 @@ enum DanmakuMerge {
   twenty(20, '20 秒'),
   thirty(30, '30 秒');
 
-  const DanmakuMerge(this.seconds, this.label);
+  const DanmakuMerge(this.seconds, this._label);
 
   final int seconds;
-  final String label;
+  final String _label;
+  String get label => tr(_label);
 }
 
 enum VideoFit {
@@ -55,9 +54,10 @@ enum VideoFit {
   ratio4x3('4:3'),
   ratio16x9('16:9');
 
-  const VideoFit(this.label);
+  const VideoFit(this._label);
 
-  final String label;
+  final String _label;
+  String get label => tr(_label);
 
   Size size(Size box, Size video, double pixelRatio) {
     final aspect = video.width / video.height;
@@ -113,6 +113,7 @@ class PlaybackPreferences {
     this.danmakuMerge = DanmakuMerge.ten,
     this.danmakuWords = const [],
     this.preload = true,
+    this.androidEngine = AndroidPlayerEngine.exoplayer,
     this.televisionDecoder = TelevisionDecoder.optimized,
     this.preopen,
     this.doubleTapSeek = true,
@@ -147,9 +148,10 @@ class PlaybackPreferences {
   final double boostSpeed;
 
   String get boostLabel =>
-      '${boostSpeed % 1 == 0 ? boostSpeed.toInt() : boostSpeed} 倍速';
+      tr('{0} 倍速', [boostSpeed % 1 == 0 ? boostSpeed.toInt() : boostSpeed]);
   final List<String> danmakuWords;
   final bool preload;
+  final AndroidPlayerEngine androidEngine;
   final TelevisionDecoder televisionDecoder;
   final bool? preopen;
   final bool doubleTapSeek;
@@ -186,6 +188,7 @@ class PlaybackPreferences {
     double? boostSpeed,
     List<String>? danmakuWords,
     bool? preload,
+    AndroidPlayerEngine? androidEngine,
     TelevisionDecoder? televisionDecoder,
     bool? preopen,
     bool? doubleTapSeek,
@@ -219,6 +222,7 @@ class PlaybackPreferences {
     boostSpeed: boostSpeed ?? this.boostSpeed,
     danmakuWords: danmakuWords ?? this.danmakuWords,
     preload: preload ?? this.preload,
+    androidEngine: androidEngine ?? this.androidEngine,
     televisionDecoder: televisionDecoder ?? this.televisionDecoder,
     preopen: preopen ?? this.preopen,
     doubleTapSeek: doubleTapSeek ?? this.doubleTapSeek,
@@ -254,6 +258,8 @@ class PlaybackPreferences {
     'boostSpeed': boostSpeed,
     'danmakuWords': danmakuWords,
     'preload': preload,
+    if (androidEngine != AndroidPlayerEngine.exoplayer)
+      'androidEngine': androidEngine.name,
     'televisionDecoder': televisionDecoder.name,
     if (preopen != null) 'preopen': preopen,
     'doubleTapSeek': doubleTapSeek,
@@ -282,7 +288,7 @@ class PlaybackPreferences {
     final danmakuScale = (value['danmakuScale'] as num? ?? 1).toDouble();
     final danmakuColor = value['danmakuColor'] as int? ?? 0xFFFFFFFF;
     if (!playbackSpeeds.contains(speed) || quality < 0 || quality > 4320) {
-      throw const FormatException('播放偏好无效');
+      throw FormatException(tr('播放偏好无效'));
     }
     return PlaybackPreferences(
       speed: speed,
@@ -319,6 +325,9 @@ class PlaybackPreferences {
           DanmakuMerge.ten,
       danmakuWords: normalizeDanmakuWords(value['danmakuWords']),
       preload: preload,
+      androidEngine:
+          AndroidPlayerEngine.values.asNameMap()[value['androidEngine']] ??
+          AndroidPlayerEngine.exoplayer,
       televisionDecoder:
           TelevisionDecoder.values.asNameMap()[value['televisionDecoder']] ??
           TelevisionDecoder.optimized,

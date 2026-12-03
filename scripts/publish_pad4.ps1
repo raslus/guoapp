@@ -30,6 +30,12 @@ $jobs = @(
 
 Write-Host "版本：$version"
 
+# 上传前先清掉远端旧包，只保留本次版本，避免发布目录越堆越大
+Write-Host "清理远端旧包（保留 $base-*）："
+$cleanup = "find $RemoteRoot/windows $RemoteRoot/android -maxdepth 1 -type f -name 'guoapp-*' ! -name '$base-*' -delete"
+& ssh.exe $SshHost $cleanup
+if ($LASTEXITCODE -ne 0) { throw '清理远端旧包失败' }
+
 foreach ($job in $jobs) {
     if (-not (Test-Path -LiteralPath $job.Src)) {
         Write-Host "跳过（不存在）：$($job.Src)"
@@ -42,6 +48,6 @@ foreach ($job in $jobs) {
 
 Write-Host '远端当前版本：'
 foreach ($platform in 'windows', 'android') {
-    $payload = 'curl -s -m 5 "http://127.0.0.1:8088/v1/latest?platform=' + $platform + '"'
+    $payload = 'curl -s -m 5 "http://127.0.0.1:8088/v1/latest?platform={0}"' -f $platform
     & ssh.exe $SshHost $payload
 }

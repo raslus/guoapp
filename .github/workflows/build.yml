@@ -215,15 +215,12 @@ jobs:
       - *setup-go
       - *setup-flutter
       - name: Check Xcode and CocoaPods
-        id: xcode
         shell: bash
         run: |
           set -euo pipefail
           xcode-select -p
           xcodebuild -version
-          sdk_path="$(xcrun --sdk iphoneos --show-sdk-path)"
-          echo "$sdk_path"
-          echo "sdk=$(basename "$sdk_path")" >> "$GITHUB_OUTPUT"
+          xcrun --sdk iphoneos --show-sdk-path
           xcrun --sdk iphoneos --find clang
           if ! command -v pod >/dev/null 2>&1; then
             brew install cocoapods
@@ -231,15 +228,7 @@ jobs:
           pod --version
           go version
           flutter --version
-          brew install meson ninja cmake pkgconf
           flutter precache --ios
-      - name: Cache iOS custom libmpv
-        uses: actions/cache@v4
-        with:
-          path: |
-            native/build/ios/mpv/Mpv
-            native/build/ios/mpv/stamp
-          key: ios-mpv-${{ runner.os }}-${{ steps.xcode.outputs.sdk }}-${{ hashFiles('native/ios_mpv/*', 'pubspec.lock') }}
       - name: Build unsigned iOS packages
         run: python scripts/build_ios.py
       - uses: actions/upload-artifact@v4
@@ -346,6 +335,7 @@ jobs:
 
           iOS：
           - *-ios-unsigned.ipa：未签名 IPA，可用相关工具安装
+          - AltStore / SideStore 更新源：https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/altstore.json
 
           Windows：
           - *-windows-x64-setup.exe：安装包，默认安装到当前用户，无需管理员权限；安装时可改为所有用户
@@ -356,6 +346,8 @@ jobs:
 
           Linux：
           - *-linux-x86_64.AppImage：适用于 x86_64 Linux 桌面（glibc 2.35 及以上），赋予执行权限（chmod +x）后运行
+
+          国内下载加速：在任意安装包直链前加上镜像前缀即可下载，例如 https://gh-proxy.org/、https://gh-proxy.com/、https://edgeone.gh-proxy.org/、https://ghfast.top/ 。
 
           Android 签名证书 SHA-256：${SIGNING_CERT_SHA256}
           EOF
@@ -370,6 +362,13 @@ jobs:
             { printf '更新内容：\n\n%s\n\n' "$changes"; cat notes.md; } > notes.tmp
             mv notes.tmp notes.md
           fi
+          python scripts/altstore_source.py \
+            --channel stable \
+            --ipa release \
+            --tag "$TAG" \
+            --repository "$GITHUB_REPOSITORY" \
+            --output release/altstore.json \
+            --notes-file changes.md
           gh release create "$TAG" release/* --target "$GITHUB_SHA" --title "小果影视 ${VERSION}" --notes-file notes.md
       - name: 推送到 Telegram 频道
         continue-on-error: true

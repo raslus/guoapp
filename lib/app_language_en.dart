@@ -103,7 +103,7 @@ const englishTexts = <String, String>{
       'Episode {0} hasn\'t been converted to mp4 yet and can\'t be exported',
   '已导出，但 App 内副本未能删除：{0}':
       'Exported, but the in-app copy couldn\'t be deleted: {0}',
-  '、': ',',
+  '、': ', ',
   '未命名': 'Untitled',
   '第{0}集': 'Ep. {0}',
   '第{0}-{1}集等{2}集': 'Ep. {0}-{1} and more ({2} episodes)',
@@ -122,6 +122,7 @@ const englishTexts = <String, String>{
   '第{0}{1}已上线': 'Season {0} is out',
   '更新{0}季': '{0} new seasons',
   '系列剧提醒无效': 'Invalid series reminder',
+  '系列目录无效': 'Invalid series catalog',
   '追剧状态无效': 'Invalid follow state',
   '追剧检查记录无效': 'Invalid follow check record',
   '页面不存在': 'Page not found',
@@ -331,7 +332,7 @@ const englishTexts = <String, String>{
   '定位当前': 'Jump to current',
   '正在浏览': 'Browsing',
   '选集分段': 'Episode ranges',
-  '，': ',',
+  '，': ', ',
   '看至第{0}集': 'Watched to ep. {0}',
   '待上线': 'Coming soon',
   '系列多季': 'Multiple seasons',
@@ -482,7 +483,13 @@ const englishTexts = <String, String>{
   '管理站源': 'Manage sources',
   '未能切换站源，请重试': 'Couldn\'t switch sources. Please try again',
   '取消追剧 {0} 部？': 'Unfollow {0} dramas?',
+  '取消追剧该系列（共 {0} 季）？': 'Unfollow this series ({0} seasons)?',
+  '取消追剧 {0} 项（共 {1} 季）？': 'Unfollow {0} items ({1} seasons)?',
+  '将取消所选系列中全部已追季，观看记录会保留。':
+      'All followed seasons in the selected series will be unfollowed. Watch history will be kept.',
   '观看记录会保留。': 'Watch history will be kept.',
+  '在看第{0}季': 'Watching S{0}',
+  '共{0}季': '{0} seasons',
   '取消追剧': 'Unfollow',
   '搜索追剧': 'Search follows',
   '有更新': 'Updated',
@@ -533,7 +540,7 @@ const englishTexts = <String, String>{
   '{0}：{1}': '{0}: {1}',
   '站源{0}失败：{1}': 'Source {0} failed: {1}',
   '安装': 'Install',
-  '；': ';',
+  '；': '; ',
   '已{0} {1} 个站源': '{0}: {1} sources done',
   '{0} 个失败：{1}': '{0} failed: {1}',
   '无法读取模块仓库，备份里的模块未安装：{0}':
@@ -792,10 +799,10 @@ const englishTexts = <String, String>{
   '备份已保存': 'Backup saved',
   '备份文件过大或无法读取': 'The backup file is too large or can\'t be read',
   '恢复备份？': 'Restore backup?',
-  '包含 {0} 个用户、{1} 个模块。': 'Contains {0} users and {1} modules.',
-  '包含 {0} 个用户。': 'Contains {0} users.',
+  '包含 {0} 个用户、{1} 个模块。': 'Contains {0} users and {1} modules. ',
+  '包含 {0} 个用户。': 'Contains {0} users. ',
   '将替换本机的用户、追剧、观看记录、偏好设置和站源开关；已下载视频保留。':
-      'This replaces the users, follows, watch history, preferences and source switches on this device; downloaded videos are kept.',
+      'This replaces the users, follows, watch history, preferences and source switches on this device; downloaded videos are kept. ',
   '恢复后使用备份内的管理员密码登录，并可选择安装本机缺少的模块。':
       'After restoring, sign in with the admin password from the backup, and optionally install modules missing on this device.',
   '恢复后使用备份内的管理员密码登录。':
@@ -918,6 +925,9 @@ const englishTexts = <String, String>{
   '预开下一集': 'Preopen next episode',
   '提前打开下一集的播放器，切集无需等待':
       'Opens the next episode\'s player in advance so switching is instant',
+  '过滤 HLS 插播广告': 'Filter HLS mid-roll ads',
+  '播放和下载时跳过 m3u8 中的插播广告切片；如个别视频缺段可关闭，下次打开或新建下载时生效':
+      'Skips inserted ad segments in m3u8 playlists during playback and downloads. Turn off if a video is missing scenes; takes effect next time a video opens or downloads',
   '横屏视频也使用竖屏样式': 'Portrait style for landscape videos',
   '竖屏观看横屏视频时画面居中，上下滑动切集，点选集右边的按钮进入全屏':
       'Landscape videos are centered in portrait mode; swipe up or down to switch episodes, and tap the button next to Episodes for fullscreen',
@@ -963,6 +973,10 @@ const englishTexts = <String, String>{
   '窗口始终显示在其他窗口上方，重启应用后仍然生效':
       'Keeps the window above others, even after restarting the app',
   '小窗置顶': 'Mini player always on top',
+  '鼠标穿透': 'Click-through',
+  '退出小窗': 'Exit mini player',
+  '可在右下角任务栏托盘图标中开关鼠标穿透或退出小窗':
+      'Toggle click-through or exit the mini player from the taskbar tray icon',
   '进入小窗播放时自动置顶窗口，关闭后小窗不再强制置顶':
       'Keeps the mini player above other windows; when off, the mini player is not forced on top',
   '小窗贴边隐藏': 'Hide mini player at edges',
@@ -1119,6 +1133,11 @@ const englishTexts = <String, String>{
   '不再提醒': 'Don\'t remind',
   '忽略此版本': 'Ignore this version',
   '忽略': 'Ignore',
+  '加速下载': 'Mirror download',
+  'GitHub 发布页': 'GitHub release',
+  '正在选择可用镜像…': 'Finding an available mirror…',
+  '镜像暂不可用，已改为打开 GitHub 发布页':
+      'Mirrors are temporarily unavailable; opening GitHub release instead',
   '正在验证…': 'Verifying…',
   '选择用户': 'Choose user',
   '本地记录已锁定': 'Local records locked',
@@ -1320,4 +1339,17 @@ const englishTexts = <String, String>{
       'Episode {0} has a different video format from the others and can\'t be merged losslessly. Select episodes with the same format, or delete and re-download them.',
   '第 {0} 集的音轨有无状态和其余集不同，无法无损合并。请分开选择格式相同的集，或删除后重新下载这些集。':
       'Episode {0} differs from the others in whether it has an audio track and can\'t be merged losslessly. Select episodes with the same format, or delete and re-download them.',
+  '翻译站源内容': 'Translate source content',
+  '在标题和简介下方显示设备端翻译，首次开启需下载约 30 MB 翻译模型':
+      'Shows on-device translations under titles and synopses. The first time downloads a translation model of about 30 MB',
+  '翻译模型下载失败，请检查网络后重试':
+      'Translation model download failed. Check your network and try again',
+  '翻译模型已就绪': 'Translation model ready',
+  '正在下载翻译模型': 'Downloading translation model',
+  '正在下载翻译模型（约 30 MB），已用时 {0}':
+      'Downloading translation model (about 30 MB), {0} elapsed',
+  '约 30 MB，用时取决于网络速度。下载完成后会自动开启翻译，可以先关闭此窗口。':
+      'About 30 MB; how long it takes depends on your network. Translation turns on automatically when it finishes, so you can close this window.',
+  '已用时 {0}': '{0} elapsed',
+  '后台下载': 'Run in background',
 };

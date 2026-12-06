@@ -49,12 +49,16 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
   final bool software;
   final bool lowMemory;
   final ValueNotifier<int?> textureId = ValueNotifier<int?>(null);
+  final ValueNotifier<Rect> videoCrop = ValueNotifier<Rect>(
+    const Rect.fromLTRB(0, 0, 1, 1),
+  );
   final _transitionController =
       StreamController<({String tag, bool auto})>.broadcast();
 
   int? _id;
   bool _disposed = false;
   bool _ready = false;
+  Object? _initError;
 
   @override
   Stream<({String tag, bool auto})> get onQueueTransition =>
@@ -89,6 +93,7 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
       if (!completer.isCompleted) completer.complete();
       configuration.ready?.call();
     } catch (error, stack) {
+      _initError = error;
       if (!completer.isCompleted) completer.completeError(error, stack);
       if (!_disposed) {
         errorController.add(tr('ExoPlayer 初始化失败: {0}', [error]));
@@ -173,6 +178,18 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
         final playing = event['playing'] == true;
         state = state.copyWith(playing: playing);
         playingController.add(playing);
+      case 'videoCrop':
+        final left = (event['left'] as num? ?? 0.0).toDouble().clamp(0.0, 0.99);
+        final top = (event['top'] as num? ?? 0.0).toDouble().clamp(0.0, 0.99);
+        final right = (event['right'] as num? ?? 1.0).toDouble().clamp(
+          left + 0.01,
+          1.0,
+        );
+        final bottom = (event['bottom'] as num? ?? 1.0).toDouble().clamp(
+          top + 0.01,
+          1.0,
+        );
+        videoCrop.value = Rect.fromLTRB(left, top, right, bottom);
       case 'videoSize':
         final width = (event['width'] as num? ?? 0).toInt();
         final height = (event['height'] as num? ?? 0).toInt();
@@ -244,7 +261,10 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
   @override
   Future<void> open(Playable playable, {bool play = true}) async {
     final id = await _requireId();
-    if (id == null) return;
+    if (id == null) {
+      if (_disposed) return;
+      throw _initError ?? StateError(tr('无法初始化 ExoPlayer'));
+    }
     final Media media;
     if (playable is Media) {
       media = playable;
@@ -405,6 +425,7 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
       } catch (_) {}
     }
     textureId.value = null;
+    videoCrop.value = const Rect.fromLTRB(0, 0, 1, 1);
     await _transitionController.close();
     await super.dispose();
   }

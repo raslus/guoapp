@@ -20,7 +20,7 @@ const _manualCooldown = Duration(seconds: 30);
 DateTime? _lastManualCheck;
 AppUpdate? _lastManualUpdate;
 
-enum _UpdateChoice { mute, skip, dismiss, download }
+enum _UpdateChoice { mute, skip, dismiss, download, mirrorDownload }
 
 void startBackgroundStartupTasks(BuildContext context, LocalStore store) {
   if (_backgroundStarted) return;
@@ -75,6 +75,8 @@ Future<void> _checkAppUpdateAtStartup(
       await store.setIgnoredUpdate(update.version);
     case _UpdateChoice.download:
       if (context.mounted) await _startUpdate(context, update);
+    case _UpdateChoice.mirrorDownload:
+      if (context.mounted) await _openMirrorDownload(context, update);
     case _UpdateChoice.dismiss || null:
       return;
   }
@@ -113,7 +115,10 @@ Future<void> checkUpdateManually(BuildContext context) async {
   }
   if (!context.mounted) return;
   final choice = await _askUpdate(context, current, update, manual: true);
-  if (choice == _UpdateChoice.download && context.mounted) {
+  if (!context.mounted) return;
+  if (choice == _UpdateChoice.mirrorDownload) {
+    await _openMirrorDownload(context, update);
+  } else if (choice == _UpdateChoice.download) {
     await _startUpdate(context, update);
   }
 }
@@ -124,6 +129,7 @@ Future<_UpdateChoice?> _askUpdate(
   AppUpdate update, {
   required bool manual,
 }) {
+  final hasDirect = update.downloadUrl.isNotEmpty;
   return showDialog<_UpdateChoice>(
     context: context,
     builder: (dialogContext) => AlertDialog(
@@ -138,6 +144,7 @@ Future<_UpdateChoice?> _askUpdate(
           if (!manual) (_UpdateChoice.mute, tr('不再提醒')),
           if (!manual) (_UpdateChoice.skip, tr('忽略此版本')),
           (_UpdateChoice.dismiss, tr('忽略')),
+          if (hasDirect) (_UpdateChoice.download, tr('GitHub 发布页')),
         ])
           FocusRing(
             radius: 20,
@@ -150,9 +157,11 @@ Future<_UpdateChoice?> _askUpdate(
           radius: 20,
           child: FilledButton(
             autofocus: true,
-            onPressed: () =>
-                Navigator.pop(dialogContext, _UpdateChoice.download),
-            child: Text(tr('更新')),
+            onPressed: () => Navigator.pop(
+              dialogContext,
+              hasDirect ? _UpdateChoice.mirrorDownload : _UpdateChoice.download,
+            ),
+            child: Text(hasDirect ? tr('加速下载') : tr('更新')),
           ),
         ),
       ],
@@ -163,8 +172,8 @@ Future<_UpdateChoice?> _askUpdate(
 /// 优先用更新服务器给出的安装包地址下载，下载完直接拉起安装程序；
 /// 服务器没给地址（比如只配了发布页）时退回打开浏览器。
 Future<void> _startUpdate(BuildContext context, AppUpdate update) async {
-  final link = update.download;
-  if (link == null || link.isEmpty) {
+  final link = update.downloadUrl;
+  if (link.isEmpty) {
     await _openRelease(context, update.url);
     return;
   }
@@ -226,8 +235,8 @@ Future<File> _downloadPackage(
   AppUpdate update,
   void Function(int received, int? total) onProgress,
 ) async {
-  final link = update.download;
-  if (link == null || link.isEmpty) throw const FormatException('没有下载地址');
+  final link = update.downloadUrl;
+  if (link.isEmpty) throw const FormatException('没有下载地址');
   final uri = Uri.parse(link);
   final name = uri.pathSegments.isEmpty
       ? 'guoapp-update'
@@ -312,6 +321,26 @@ Future<void> _openReleasePath(
 ) async {
   if (!await launchUrl(Uri.file(path))) {
     messenger.showSnackBar(SnackBar(content: Text('更新已下载：$path')));
+    }
+  }
+
+Future<void> _openMirrorDownload(BuildContext context, AppUpdate update) async {
+  final repository = AppScope.of(context).repository;
+  final messenger = ScaffoldMessenger.of(context);
+  messenger
+    ..hideCurrentSnackBar()
+    ..showSnackBar(SnackBar(content: Text(tr('正在选择可用镜像…'))));
+  try {
+    final resolved = await repository.resolveUpdateDownload(update.downloadUrl);
+    if (!context.mounted) return;
+    messenger.hideCurrentSnackBar();
+    await _openRelease(context, resolved);
+  } catch (_) {
+    if (!context.mounted) return;
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(tr('镜像暂不可用，已改为打开 GitHub 发布页'))));
+    await _openRelease(context, update.url);
   }
 }
 

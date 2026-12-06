@@ -1,8 +1,11 @@
+import 'dart:async';
+import 'dart:io';
 import 'dart:ui';
 
 import 'package:duanju_app/core_bridge.dart';
 import 'package:duanju_app/local_store.dart';
 import 'package:duanju_app/models.dart';
+import 'package:duanju_app/playback_preloader.dart';
 import 'package:duanju_app/playback_session.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_kit/media_kit.dart';
@@ -16,6 +19,7 @@ class _PlaybackRepository extends FakeRepository {
   final preloaded = <int>[];
   var fallbacks = 0;
   var resolveFailure = '';
+  AppFailure? preloadFailure;
   var _sessions = 0;
 
   PlaybackPlan _plan({int route = 0}) {
@@ -56,6 +60,7 @@ class _PlaybackRepository extends FakeRepository {
     bool online = false,
   }) async {
     preloaded.add(episode.number);
+    if (preloadFailure case final failure?) throw failure;
     return _plan();
   }
 
@@ -64,6 +69,16 @@ class _PlaybackRepository extends FakeRepository {
 }
 
 final _show = drama('show', title: '测试剧');
+
+class _SlowDisposalPlayer extends FakePlayer {
+  final readyToDispose = Completer<void>();
+
+  @override
+  Future<void> dispose() async {
+    await readyToDispose.future;
+    await super.dispose();
+  }
+}
 
 Future<(PlaybackSession, FakePlayer)> _open(
   _PlaybackRepository repository,
@@ -314,6 +329,37 @@ void main() {
     expect(player.disposed, isTrue);
   });
 
+  test(
+    'macOS exit waits for a closing session and disposes an open session',
+    () async {
+      final repository = _PlaybackRepository();
+      final store = await openStore();
+      final standby = _SlowDisposalPlayer();
+      final (closingSession, _) = await _open(
+        repository,
+        store,
+        standby: standby,
+      );
+      final (_, openPlayer) = await _open(repository, store);
+
+      _close(closingSession);
+      var readyToExit = false;
+      final exit = PlaybackSession.disposeForAppExit().then((_) {
+        readyToExit = true;
+      });
+      try {
+        await pumpEventQueue();
+        expect(openPlayer.disposed, isTrue);
+        expect(readyToExit, isFalse);
+      } finally {
+        standby.readyToDispose.complete();
+        await exit;
+      }
+      expect(standby.disposed, isTrue);
+    },
+    skip: !Platform.isMacOS,
+  );
+
   test('video size sets the aspect ratio', () async {
     final repository = _PlaybackRepository();
     final store = await openStore();
@@ -372,6 +418,34 @@ void main() {
       expect(player.state.playing, isTrue);
     },
   );
+
+  testWidgets('next episode preload respects the native retry deadline', (
+    tester,
+  ) async {
+    final repository = _PlaybackRepository();
+    var now = DateTime.utc(2026, 12, 1);
+    final retryAt = now.add(const Duration(minutes: 2));
+    repository.preloadFailure = AppFailure('站源限流', retryAt: retryAt);
+    final preloader = PlaybackPreloader(repository, now: () => now);
+    addTearDown(preloader.dispose);
+    final episode = dramaDetail(_show, count: 2).episodes.last;
+
+    Future<void> prepare() async {
+      preloader.prepare(_show, episode);
+      await tester.pump(const Duration(seconds: 1));
+    }
+
+    await prepare();
+    now = retryAt.subtract(const Duration(seconds: 1));
+    await prepare();
+    expect(repository.preloaded, [2]);
+
+    repository.preloadFailure = null;
+    now = retryAt;
+    await prepare();
+    expect(repository.preloaded, [2, 2]);
+    expect(preloader.ready, isTrue);
+  });
 
   test('the next episode waits paused in the standby player', () async {
     final repository = _PlaybackRepository();
@@ -656,6 +730,37 @@ void main() {
   );
 
   test(
+    'failed queue append backs off and a new episode resets the backoff',
+    () async {
+      final repository = _PlaybackRepository();
+      final store = await openStore();
+      final platform = FakeSeamlessPlatform()
+        ..enqueueError = StateError('append failed');
+      final player = FakePlayer()..platform = platform;
+      final session = PlaybackSession(
+        repository: repository,
+        store: store,
+        detail: dramaDetail(_show, count: 3),
+        player: player,
+        index: 0,
+      );
+      addTearDown(() {
+        session.dispose();
+      });
+      await pumpEventQueue();
+      await _settle(player);
+      expect(repository.preloaded, hasLength(1));
+      player.progress(_seconds(61), duration: _seconds(100));
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      expect(repository.preloaded, hasLength(1));
+      expect(repository.released, contains('session-2'));
+      await session.play(1);
+      await _settle(player);
+      expect(repository.preloaded, hasLength(2));
+    },
+  );
+
+  test(
     'seamless queue player advances queued next episode on manual next',
     () async {
       final repository = _PlaybackRepository();
@@ -759,6 +864,153 @@ void main() {
       session.setForeground(false);
       expect(session.paused, isTrue);
       expect(player.state.playing, isFalse);
+    },
+  );
+
+  test(
+    'audio detection clears when a video track, video params, episode switch, or engine fallback arrives',
+    () async {
+      final repository = _PlaybackRepository();
+      final store = await openStore();
+      final platform = FakeSeamlessPlatform();
+      final player = FakePlayer()..platform = platform;
+      final fallback = FakePlayer();
+      final session = PlaybackSession(
+        repository: repository,
+        store: store,
+        detail: dramaDetail(_show, count: 3),
+        player: player,
+        nativeFallback: () => fallback,
+        index: 0,
+      );
+      addTearDown(() async {
+        session.dispose();
+        await pumpEventQueue();
+      });
+      await pumpEventQueue();
+
+      player.setTracks(hasAudio: true);
+      expect(session.audio, isTrue);
+
+      player.setTracks(hasVideo: true, hasAudio: true);
+      expect(session.audio, isFalse);
+
+      player.setTracks(hasAudio: true);
+      expect(session.audio, isTrue);
+
+      player.resize(1080, 1920);
+      expect(session.audio, isFalse);
+
+      player.setTracks(hasAudio: true);
+      expect(session.audio, isTrue);
+
+      await session.play(1);
+      expect(session.audio, isFalse);
+
+      player.setTracks(hasAudio: true);
+      expect(session.audio, isTrue);
+
+      player.fail('UNSUPPORTED_VIDEO_TRACK: video/hevc');
+      await pumpEventQueue();
+      expect(session.player, same(fallback));
+      expect(session.audio, isFalse);
+    },
+  );
+
+  test(
+    'open exception on seamless queue player falls back and clears loading',
+    () async {
+      final repository = _PlaybackRepository();
+      final store = await openStore();
+      final platform = FakeSeamlessPlatform();
+      final player = FakePlayer()
+        ..platform = platform
+        ..openError = StateError('ExoPlayer unavailable');
+      final fallback = FakePlayer();
+      final session = PlaybackSession(
+        repository: repository,
+        store: store,
+        detail: dramaDetail(_show, count: 2),
+        player: player,
+        nativeFallback: () => fallback,
+        index: 0,
+      );
+      addTearDown(() async {
+        session.dispose();
+        await pumpEventQueue();
+      });
+      await pumpEventQueue();
+
+      expect(session.player, same(fallback));
+      expect(session.loading, isFalse);
+      expect(session.ready, isTrue);
+      expect(session.error, isNull);
+      expect(fallback.opened, hasLength(1));
+      expect(fallback.opened.single.uri, 'https://media.test/1.m3u8');
+      expect(player.disposed, isTrue);
+    },
+  );
+
+  test(
+    'fallback opens the current episode even when autoplay is disabled',
+    () async {
+      final repository = _PlaybackRepository();
+      final store = await openStore();
+      final platform = FakeSeamlessPlatform();
+      final player = FakePlayer()
+        ..platform = platform
+        ..openError = StateError('ExoPlayer unavailable');
+      final fallback = FakePlayer();
+      final session = PlaybackSession(
+        repository: repository,
+        store: store,
+        detail: dramaDetail(_show, count: 2),
+        player: player,
+        nativeFallback: () => fallback,
+        index: 0,
+        autoplay: false,
+      );
+      addTearDown(() async {
+        session.dispose();
+        await pumpEventQueue();
+      });
+      await pumpEventQueue();
+
+      expect(session.player, same(fallback));
+      expect(session.ready, isTrue);
+      expect(fallback.opened, hasLength(1));
+      expect(fallback.state.playing, isFalse);
+    },
+  );
+
+  test(
+    'unexpected position drop to near zero preserves resume position, saved progress, and relative seeks',
+    () async {
+      final repository = _PlaybackRepository();
+      final store = await openStore();
+      final (session, player) = await _open(repository, store);
+
+      player.progress(_seconds(120), duration: _seconds(600));
+      await session.saveProgress();
+      expect(session.currentPosition, 120);
+      expect(store.watched(_show.id)!.position, 120);
+
+      player.progress(_seconds(0.5), duration: _seconds(600));
+      await session.saveProgress();
+      expect(session.currentPosition, 120);
+      expect(store.watched(_show.id)!.position, 120);
+
+      final target = session.seekBy(10);
+      await pumpEventQueue();
+      expect(target, _seconds(130));
+      expect(player.seeks.last, _seconds(130));
+
+      player.progress(_seconds(130), duration: _seconds(600));
+      expect(await session.seekTo(_seconds(5)), isTrue);
+      player.progress(_seconds(5), duration: _seconds(600));
+      await session.saveProgress();
+      expect(session.currentPosition, 5);
+      expect(store.watched(_show.id)!.position, 5);
     },
   );
 }

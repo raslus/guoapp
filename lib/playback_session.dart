@@ -12,6 +12,7 @@ import 'danmaku_controller.dart';
 import 'danmaku_style.dart';
 import 'diary_service.dart';
 import 'follow_state.dart';
+import 'ios_mpv_queue_player.dart';
 import 'local_store.dart';
 import 'media_controls.dart';
 import 'models.dart';
@@ -35,13 +36,17 @@ Size? videoDisplaySize(VideoParams parameters) {
       : Size(width.toDouble(), height.toDouble());
 }
 
+bool _hasVideoTrack(Tracks tracks) => tracks.video.any(
+  (track) =>
+      track.id != 'auto' &&
+      track.id != 'no' &&
+      track.albumart != true &&
+      track.image != true,
+);
+
 bool audioOnly(Tracks tracks) {
   bool real(String id) => id != 'auto' && id != 'no';
-  return tracks.audio.any((track) => real(track.id)) &&
-      !tracks.video.any(
-        (track) =>
-            real(track.id) && track.albumart != true && track.image != true,
-      );
+  return tracks.audio.any((track) => real(track.id)) && !_hasVideoTrack(tracks);
 }
 
 final _diagnosticAddress = RegExp(r'[a-z]+://\S+', caseSensitive: false);
@@ -114,7 +119,10 @@ class PlaybackSession extends ChangeNotifier {
       if (_closed || !_acceptErrors || _loading || _error != null) return;
       if (_health.stalled(
         position: player.state.position,
-        playing: player.state.playing && _playIntent,
+        playing:
+            (player.state.playing || player.state.buffering) &&
+            _playIntent &&
+            !player.state.completed,
         foreground: _foreground,
         now: DateTime.now(),
       )) {
@@ -125,7 +133,27 @@ class PlaybackSession extends ChangeNotifier {
         unawaited(_recover('position_stalled_20s'));
       }
     });
+    if (Platform.isMacOS) _macOSSessions.add(this);
     unawaited(play(index, position: position, playWhenReady: autoplay));
+  }
+
+  static final _macOSSessions = <PlaybackSession>{};
+  Future<void>? _disposal;
+
+  static Future<void> disposeForAppExit() async {
+    final deadline = DateTime.now().add(const Duration(seconds: 5));
+    while (_macOSSessions.isNotEmpty) {
+      final remaining = deadline.difference(DateTime.now());
+      if (remaining <= Duration.zero) break;
+      try {
+        await Future.wait([
+          for (final session in _macOSSessions.toList())
+            session._disposeForAppExit().catchError((Object _) {}),
+        ]).timeout(remaining);
+      } on TimeoutException {
+        break;
+      }
+    }
   }
 
   void _bind() {
@@ -135,7 +163,7 @@ class PlaybackSession extends ChangeNotifier {
     _subscriptions.clear();
     final size = videoDisplaySize(player.state.videoParams);
     if (size != null) _videoSize = size;
-    if (audioOnly(player.state.tracks)) _audioDetected = true;
+    _audioDetected = audioOnly(player.state.tracks);
     _buffering(player.state.buffering);
     final stream = player.stream;
     final queue = _queuePlayer;
@@ -145,7 +173,9 @@ class PlaybackSession extends ChangeNotifier {
       stream.completed.listen(_completed),
       stream.position.listen((position) {
         if (!_closed && _openedIndex == _index && position > Duration.zero) {
-          _resumePosition = position.inMilliseconds / 1000;
+          if (!_isUnexpectedPositionDrop(position)) {
+            _resumePosition = position.inMilliseconds / 1000;
+          }
           if (position >= const Duration(seconds: 2)) {
             unawaited(_logVideoOutput(player.state.videoParams));
           }
@@ -166,14 +196,20 @@ class PlaybackSession extends ChangeNotifier {
       for (final changes in [stream.duration, stream.buffer, stream.rate])
         changes.listen((_) => _sync()),
       stream.tracks.listen((tracks) {
-        if (_audioDetected || !audioOnly(tracks)) return;
-        _audioDetected = true;
+        final next = _hasVideoTrack(tracks)
+            ? false
+            : audioOnly(tracks)
+            ? true
+            : _audioDetected;
+        if (next == _audioDetected) return;
+        _audioDetected = next;
         _notify();
       }),
       stream.videoParams.listen((parameters) {
         final size = videoDisplaySize(parameters);
         if (size == null || _closed) return;
         _videoSize = size;
+        _audioDetected = false;
         _notify();
         unawaited(_logVideoOutput(parameters));
       }),
@@ -217,7 +253,7 @@ class PlaybackSession extends ChangeNotifier {
     }
     final session = _plan?.session ?? '';
     if (session.isEmpty || session == _videoOutputSession) return;
-    if (platform is SeamlessQueuePlayer) {
+    if (platform is SeamlessQueuePlayer && platform is! NativePlayer) {
       final queue = platform as SeamlessQueuePlayer;
       _videoOutputSession = session;
       final info = await queue.videoDiagnostics().catchError(
@@ -235,6 +271,7 @@ class PlaybackSession extends ChangeNotifier {
           'local=${plan?.local ?? false} '
           'video=${info['videoCodec']} audio=${info['audioCodec']} '
           'fps=${info['fps']} size=${info['width']}x${info['height']} '
+          'rendered=${info['renderedFrames']} '
           'dropped=${info['droppedFrames']}',
         );
       }
@@ -304,6 +341,9 @@ class PlaybackSession extends ChangeNotifier {
   int _index;
   int _openedIndex = -1;
   int _generation = 0;
+  int? _openingVideoGeneration;
+  String _preloadDecision = '';
+  DateTime _queueRetryAt = DateTime(2000);
   int _seekSequence = 0;
   bool _loading = true;
   bool _online = false;
@@ -347,7 +387,7 @@ class PlaybackSession extends ChangeNotifier {
       !_engineFellBack && _nativeFallback != null && _queuePlayer != null;
 
   String _mediaUrl(Player target, PlaybackPlan plan) =>
-      target.platform is SeamlessQueuePlayer
+      target.platform is SeamlessQueuePlayer && target.platform is! NativePlayer
       ? plan.decryptedOrRawUrl
       : plan.url;
   double _openedAt = 0;
@@ -357,6 +397,7 @@ class PlaybackSession extends ChangeNotifier {
   Size? _videoSize;
   VideoFit _videoFit = VideoFit.auto;
   double _resumePosition = 0;
+  DateTime? _seekAllowDropUntil;
   double _unmutedVolume = 100;
 
   Player get player => _player;
@@ -372,6 +413,17 @@ class PlaybackSession extends ChangeNotifier {
   bool get loginRequired => _loginRequired;
   String? get saveWarning => _saveWarning;
   bool get ready => !_loading && _error == null;
+  int get videoGeneration => _generation;
+  bool get openingVideo => _openingVideoGeneration == _generation;
+  bool get videoOpened {
+    final platform = player.platform;
+    return ready &&
+        _openedIndex == _index &&
+        !(platform is IOSMpvQueuePlayer &&
+            (platform.awaitingQueuedPosition ||
+                platform.hasQueuedNext &&
+                    _isUnexpectedPositionDrop(player.state.position)));
+  }
 
   bool get stalled => _stalled;
 
@@ -394,7 +446,8 @@ class PlaybackSession extends ChangeNotifier {
   int get quality => _quality;
   bool get local => _plan?.local == true;
   List<int> get qualities => _plan?.qualities ?? const [];
-  bool get danmakuSupported => SourceSite.byId(detail.drama.source).danmaku;
+  bool get danmakuSupported =>
+      _plan?.hasDanmaku == true || SourceSite.byId(detail.drama.source).danmaku;
   bool get danmakuEnabled => _danmakuEnabled;
   bool get backgroundPlayback => _backgroundPlayback;
   PlaybackPreferences get preferences => _preferences;
@@ -412,8 +465,24 @@ class PlaybackSession extends ChangeNotifier {
         : tr('自动');
   }
 
+  bool _isUnexpectedPositionDrop(Duration position) {
+    if (_openedIndex != _index || _resumePosition < 15) return false;
+    final allowUntil = _seekAllowDropUntil;
+    if (allowUntil != null && DateTime.now().isBefore(allowUntil)) {
+      return false;
+    }
+    return position.inMilliseconds / 1000 < _resumePosition - 10;
+  }
+
+  Duration _effectivePosition(Duration position) =>
+      _isUnexpectedPositionDrop(position)
+      ? Duration(milliseconds: (_resumePosition * 1000).round())
+      : position;
+
   double get currentPosition =>
-      _openedIndex == _index && player.state.position > Duration.zero
+      _openedIndex == _index &&
+          player.state.position > Duration.zero &&
+          !_isUnexpectedPositionDrop(player.state.position)
       ? player.state.position.inMilliseconds / 1000
       : _resumePosition;
 
@@ -585,6 +654,7 @@ class PlaybackSession extends ChangeNotifier {
         !_engaged ||
         store.locked ||
         !hasNext) {
+      _tracePreload('ineligible');
       _preloader.clear();
       return;
     }
@@ -604,6 +674,10 @@ class PlaybackSession extends ChangeNotifier {
         return;
       }
     } else if (_queuePlayer != null) {
+      if (DateTime.now().isBefore(_queueRetryAt)) {
+        _tracePreload('queue_retry_wait');
+        return;
+      }
       if (_sleepAtEpisodeEnd) {
         _dropQueuedNext();
         return;
@@ -612,10 +686,14 @@ class PlaybackSession extends ChangeNotifier {
           DateTime.now().difference(_queuedAt) > const Duration(minutes: 8)) {
         _dropQueuedNext();
       }
+      final canPrepare = player.platform is IOSMpvQueuePlayer
+          ? state.playing && !state.buffering && _playIntent && position >= 2000
+          : ahead >= 3000;
       if (_queuedIndex >= 0 ||
           duration <= 0 ||
           duration - position > 45000 ||
-          ahead < 3000) {
+          !canPrepare) {
+        _tracePreload(_queuedIndex >= 0 ? 'queued' : 'wait');
         return;
       }
     } else {
@@ -630,11 +708,31 @@ class PlaybackSession extends ChangeNotifier {
         return;
       }
     }
+    _tracePreload('schedule');
     _preloader.prepare(
       detail.drama,
       detail.episodes[_index + 1],
       quality: _quality,
       online: _online,
+    );
+  }
+
+  void _tracePreload(String decision) {
+    if (player.platform is! IOSMpvQueuePlayer) return;
+    final key = '$_generation:$_index:$decision';
+    if (_preloadDecision == key) return;
+    _preloadDecision = key;
+    final state = player.state;
+    unawaited(
+      repository
+          .recordVideoDiagnostic(
+            'preload $decision index=$_index position_ms=${state.position.inMilliseconds} '
+            'duration_ms=${state.duration.inMilliseconds} buffer_ms=${state.buffer.inMilliseconds} '
+            'ahead_ms=${(state.buffer - state.position).inMilliseconds} '
+            'playing=${state.playing} buffering=${state.buffering} foreground=$_foreground '
+            'engaged=$_engaged local=${_plan?.local}',
+          )
+          .catchError((Object _) {}),
     );
   }
 
@@ -660,6 +758,8 @@ class PlaybackSession extends ChangeNotifier {
     if (!completed || _loading || _closed || !_acceptErrors || _error != null) {
       return;
     }
+    final platform = player.platform;
+    if (platform is IOSMpvQueuePlayer && platform.hasQueuedNext) return;
     final duration = player.state.duration;
     final position = player.state.position;
     if (duration <= Duration.zero
@@ -951,6 +1051,7 @@ class PlaybackSession extends ChangeNotifier {
     bool playWhenReady = true,
   }) async {
     if (!_usable || index < 0 || index >= detail.episodes.length) return;
+    _queueRetryAt = DateTime(2000);
     endBoost();
     _staleAudio = false;
     _cancelResumeWatchdog();
@@ -1006,8 +1107,10 @@ class PlaybackSession extends ChangeNotifier {
       _playIntent = playWhenReady;
     }
     _resumePosition = position;
+    _seekAllowDropUntil = null;
     _openedAt = position;
     _index = index;
+    _audioDetected = false;
     _loading = true;
     _error = null;
     _localFailure = false;
@@ -1061,6 +1164,11 @@ class PlaybackSession extends ChangeNotifier {
         _plan = plan;
         installed = true;
         _acceptErrors = true;
+        if (Platform.isIOS) {
+          _openingVideoGeneration = ticket;
+          _notify();
+        }
+        final startPlaying = _foreground && _playIntent;
         await player.open(
           Media(
             _mediaUrl(player, plan),
@@ -1070,7 +1178,7 @@ class PlaybackSession extends ChangeNotifier {
                 : null,
             extras: {'tag': 'ep:$index:${++_queueSequence}'},
           ),
-          play: _foreground && _playIntent,
+          play: startPlaying,
         );
         if (!_current(ticket)) return;
         _openedIndex = index;
@@ -1078,6 +1186,11 @@ class PlaybackSession extends ChangeNotifier {
         await _setRate(_rate);
         if (!_current(ticket)) return;
         _loading = false;
+        final keepPlaying = _foreground && _playIntent;
+        if (Platform.isIOS && startPlaying != keepPlaying) {
+          await (keepPlaying ? player.play() : player.pause());
+          if (!_current(ticket)) return;
+        }
         _notify();
         danmaku.setPlan(plan);
         _syncDanmaku();
@@ -1109,6 +1222,7 @@ class PlaybackSession extends ChangeNotifier {
         await _release(prepared.session);
       }
     } finally {
+      if (_openingVideoGeneration == ticket) _openingVideoGeneration = null;
       if (warmed != null && !installed) await _release(warmed.session);
       if (retained != null) await _release(retained!.session);
     }
@@ -1131,8 +1245,10 @@ class PlaybackSession extends ChangeNotifier {
     _recovery.reset();
     _playIntent = playWhenReady;
     _resumePosition = 0;
+    _seekAllowDropUntil = null;
     _openedAt = 0;
     _index = index;
+    _audioDetected = false;
     _error = null;
     _localFailure = false;
     _loginRequired = false;
@@ -1189,14 +1305,37 @@ class PlaybackSession extends ChangeNotifier {
       _queuedTag = tag;
       _queuedAt = DateTime.now();
       unawaited(
-        queue
-            .setNextItem(
-              _mediaUrl(player, plan),
-              headers: plan.headers,
-              tag: tag,
-            )
-            .catchError((Object _) {
-              if (_queuedTag == tag) _dropQueuedNext();
+        (queue is IOSMpvQueuePlayer
+                ? queue.setNextPlan(plan, tag: tag)
+                : queue.setNextItem(
+                    _mediaUrl(player, plan),
+                    headers: plan.headers,
+                    tag: tag,
+                  ))
+            .then((_) {
+              if (queue is IOSMpvQueuePlayer && _queuedTag == tag) {
+                DiaryService.add('[Play] mpv 下一集已提前入队 index=$next');
+                unawaited(
+                  repository
+                      .recordVideoDiagnostic(
+                        'queue ready index=$next prefetched_bytes=${plan.prefetchedBytes} mpv=${queue.runtimeVersion}',
+                      )
+                      .catchError((Object _) {}),
+                );
+              }
+            })
+            .catchError((Object error) {
+              unawaited(
+                repository
+                    .recordVideoDiagnostic(
+                      'queue failed index=$next error=${_diagnostic(error)}',
+                    )
+                    .catchError((Object _) {}),
+              );
+              if (_queuedTag == tag) {
+                _queueRetryAt = DateTime.now().add(const Duration(seconds: 30));
+                _dropQueuedNext();
+              }
             }),
       );
       return;
@@ -1222,6 +1361,18 @@ class PlaybackSession extends ChangeNotifier {
 
   void _handleQueueTransition(({String tag, bool auto}) event) {
     if (_closed || _queuedPlan == null || event.tag != _queuedTag) return;
+    if (player.platform is IOSMpvQueuePlayer) {
+      DiaryService.add(
+        '[Play] mpv 队列切集 index=$_queuedIndex auto=${event.auto}',
+      );
+      unawaited(
+        repository
+            .recordVideoDiagnostic(
+              'queue transition index=$_queuedIndex auto=${event.auto}',
+            )
+            .catchError((Object _) {}),
+      );
+    }
     _commitQueuedTransition(
       index: _queuedIndex,
       playWhenReady: _playIntent,
@@ -1236,6 +1387,7 @@ class PlaybackSession extends ChangeNotifier {
   }) {
     final plan = _queuedPlan;
     if (plan == null || _closed) return;
+    _queueRetryAt = DateTime(2000);
     final previousPlan = _plan;
     if (auto) {
       unawaited(saveProgress());
@@ -1253,9 +1405,11 @@ class PlaybackSession extends ChangeNotifier {
     _recovery.reset();
     _playIntent = playWhenReady;
     _resumePosition = 0;
+    _seekAllowDropUntil = null;
     _openedAt = 0;
     _index = index;
     _openedIndex = index;
+    _audioDetected = false;
     _error = null;
     _localFailure = false;
     _loginRequired = false;
@@ -1372,6 +1526,7 @@ class PlaybackSession extends ChangeNotifier {
     if (_closed || _engineFellBack || create == null || _queuePlayer == null) {
       return;
     }
+    final ticket = ++_generation;
     _engineFellBack = true;
     _acceptErrors = false;
     _pendingError = false;
@@ -1386,38 +1541,44 @@ class PlaybackSession extends ChangeNotifier {
     _player = next;
     _bind();
     _notify();
+    var failed = false;
     try {
       await next.setVolume(_unmutedVolume);
+      if (!_current(ticket)) return;
       if (plan != null) {
         await _configure(next, plan);
+        if (!_current(ticket)) return;
         await _limitCache(next, !_engaged);
-        if (!_closed && _playIntent) {
-          await next.open(
-            Media(
-              _mediaUrl(next, plan),
-              httpHeaders: plan.headers,
-              start: position > 0
-                  ? Duration(milliseconds: (position * 1000).round())
-                  : null,
-            ),
-            play: _foreground,
-          );
-          _openedIndex = _index;
-          _health.reset();
-          await _setRate(_rate);
-          danmaku.setPlan(plan);
-          _syncDanmaku();
-        }
+        if (!_current(ticket)) return;
+        await next.open(
+          Media(
+            _mediaUrl(next, plan),
+            httpHeaders: plan.headers,
+            start: position > 0
+                ? Duration(milliseconds: (position * 1000).round())
+                : null,
+          ),
+          play: _foreground && _playIntent,
+        );
+        if (!_current(ticket)) return;
+        _openedIndex = _index;
+        _health.reset();
+        await _setRate(_rate);
+        if (!_current(ticket)) return;
+        _loading = false;
+        danmaku.setPlan(plan);
+        _syncDanmaku();
       }
     } catch (_) {
-      if (!_closed) {
+      failed = true;
+      if (_current(ticket)) {
         _acceptErrors = true;
         _queueRecovery('engine_fallback');
       }
     } finally {
       unawaited(previous.dispose().catchError((Object _) {}));
     }
-    if (_closed) return;
+    if (failed || !_current(ticket)) return;
     _acceptErrors = true;
     _notify();
   }
@@ -1460,10 +1621,21 @@ class PlaybackSession extends ChangeNotifier {
     return true;
   }
 
-  void togglePlayback() {
-    if (!_usable || !ready) return;
+  void togglePlayback() => _setPlaying(!player.state.playing, toggle: true);
+
+  void setPlaying(bool playing) => _setPlaying(playing);
+
+  void _setPlaying(bool playing, {bool toggle = false}) {
+    if (!_usable) return;
+    if (!ready) {
+      if (!toggle && _loading && _error == null && _playIntent != playing) {
+        _playIntent = playing;
+        _notify();
+      }
+      return;
+    }
     endBoost();
-    _playIntent = !player.state.playing;
+    _playIntent = playing;
     _health.reset();
     if (_playIntent) {
       _cancelStandbyIdle();
@@ -1482,23 +1654,29 @@ class PlaybackSession extends ChangeNotifier {
     }
     if (_playIntent && _staleAudio) {
       _staleAudio = false;
-      final position = player.state.position;
+      final position = _effectivePosition(player.state.position);
       if (player.state.duration > Duration.zero && position > Duration.zero) {
+        final target = player;
+        final generation = _generation;
         unawaited(
-          player
+          target
               .seek(position)
-              .then(
-                (_) => player.state.playing
-                    ? Future<void>.value()
-                    : player.playOrPause(),
-              )
+              .then((_) async {
+                if (_current(generation) &&
+                    _playIntent &&
+                    !target.state.playing) {
+                  await target.play();
+                }
+              })
               .catchError((Object _) {}),
         );
       } else {
-        unawaited(player.playOrPause());
+        unawaited(player.play());
       }
-    } else {
+    } else if (toggle) {
       unawaited(player.playOrPause());
+    } else {
+      unawaited(playing ? player.play() : player.pause());
     }
     if (!_playIntent) unawaited(saveProgress());
     _syncDanmaku();
@@ -1518,7 +1696,13 @@ class PlaybackSession extends ChangeNotifier {
     _resumeTimer = Timer(const Duration(seconds: 5), () {
       _resumeTimer = null;
       if (_closed || !_playIntent) return;
-      if (player.state.position > position) return;
+      final current = player.state.position;
+      if (current > position) return;
+      if (current != position &&
+          _isUnexpectedPositionDrop(current) &&
+          current > const Duration(seconds: 1)) {
+        return;
+      }
       DiaryService.add('[Play] 恢复后 5 秒没有进展，重新加载当前集');
       unawaited(_reviveCurrent());
     });
@@ -1534,6 +1718,8 @@ class PlaybackSession extends ChangeNotifier {
 
   Future<void> _reopen(Duration target) async {
     final position = target.inMilliseconds / 1000;
+    _resumePosition = position;
+    _seekAllowDropUntil = null;
     final plan = _plan;
     if (plan == null || plan.local || plan.url.isEmpty) {
       if (!local) await play(_index, position: position);
@@ -1581,12 +1767,19 @@ class PlaybackSession extends ChangeNotifier {
     _cancelResumeWatchdog();
     final ticket = ++_seekSequence;
     final generation = _generation;
+    final previousResume = _resumePosition;
+    _resumePosition = target.inMilliseconds / 1000;
+    _seekAllowDropUntil = DateTime.now().add(const Duration(seconds: 3));
     danmaku.beginSeek();
     var succeeded = false;
     try {
       await player.seek(target);
       succeeded = true;
     } catch (error) {
+      if (!_closed && ticket == _seekSequence && generation == _generation) {
+        _resumePosition = previousResume;
+        _seekAllowDropUntil = null;
+      }
       DiaryService.add('[Play] 跳转失败 目标=${target.inSeconds}s：$error');
     } finally {
       if (!_closed && ticket == _seekSequence && generation == _generation) {
@@ -1630,9 +1823,12 @@ class PlaybackSession extends ChangeNotifier {
   Duration? seekBy(int seconds) {
     final duration = player.state.duration;
     if (!ready || duration <= Duration.zero) return null;
+    final base = _effectivePosition(player.state.position);
     final target = Duration(
-      milliseconds: (player.state.position.inMilliseconds + seconds * 1000)
-          .clamp(0, duration.inMilliseconds),
+      milliseconds: (base.inMilliseconds + seconds * 1000).clamp(
+        0,
+        duration.inMilliseconds,
+      ),
     );
     unawaited(seekTo(target));
     return target;
@@ -1903,7 +2099,8 @@ class PlaybackSession extends ChangeNotifier {
 
   Future<void> saveProgress({bool quiet = false}) async {
     if (!_engaged || _openedIndex < 0 || store.profileEpoch != _epoch) return;
-    final position = player.state.position.inMilliseconds / 1000;
+    final position =
+        _effectivePosition(player.state.position).inMilliseconds / 1000;
     final duration = player.state.duration.inMilliseconds / 1000;
     if (position < .1) return;
     final key = '${detail.drama.id}:$_openedIndex:$position:$duration';
@@ -1937,7 +2134,19 @@ class PlaybackSession extends ChangeNotifier {
 
   @override
   void dispose() {
-    unawaited(saveProgress());
+    if (_disposal != null) return;
+    _disposal = _disposeSession();
+    unawaited(_disposal);
+    super.dispose();
+  }
+
+  Future<void> _disposeForAppExit() {
+    dispose();
+    return _disposal!;
+  }
+
+  Future<void> _disposeSession() async {
+    final progress = saveProgress();
     _closed = true;
     _generation++;
     store.removeListener(_accessChanged);
@@ -1971,13 +2180,17 @@ class PlaybackSession extends ChangeNotifier {
     if (queuedPlan != null) unawaited(_release(queuedPlan.session));
     final standby = _standby;
     unawaited(_loader.close().catchError((Object _) {}));
-    unawaited(
-      _operations.catchError((Object _) {}).then((_) async {
-        await _rates.catchError((Object _) {});
-        await player.dispose();
-        await standby?.dispose();
-      }),
-    );
-    super.dispose();
+    try {
+      await _operations.catchError((Object _) {});
+      await _rates.catchError((Object _) {});
+      try {
+        await player.dispose().catchError((Object _) {});
+      } finally {
+        await standby?.dispose().catchError((Object _) {});
+      }
+      await progress.catchError((Object _) {});
+    } finally {
+      if (Platform.isMacOS) _macOSSessions.remove(this);
+    }
   }
 }

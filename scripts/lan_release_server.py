@@ -107,7 +107,9 @@ class ReleaseHandler(BaseHTTPRequestHandler):
         if self.config.public_url:
             return self.config.public_url.rstrip('/')
         host = self.headers.get('Host') or f'{self.config.lan_address}:{self.config.port}'
-        return f'http://{host}'
+        scheme = (self.headers.get('X-Forwarded-Proto') or 'http').split(',')[0].strip() or 'http'
+        prefix = (self.headers.get('X-Forwarded-Prefix') or '').rstrip('/')
+        return f'{scheme}://{host}{prefix}'
 
     def log_message(self, fmt, *args):
         stamp = time.strftime('%Y-%m-%d %H:%M:%S')
@@ -148,7 +150,7 @@ class ReleaseHandler(BaseHTTPRequestHandler):
         if route == '/v1/latest':
             self.handle_latest(query, artifacts)
         elif route in ('/', '/releases'):
-            self.send(302, b'', extra={'Location': '/releases/'})
+            self.send(302, b'', extra={'Location': 'releases/'})
         elif route == '/releases/':
             self.handle_page(artifacts)
         elif route.startswith('/releases/'):
@@ -186,7 +188,7 @@ class ReleaseHandler(BaseHTTPRequestHandler):
                 mark = '（应用更新使用）' if latest and entry['name'] == latest['name'] else ''
                 rows.append(
                     f'<li><span class="tag">{platform}</span> '
-                    f'<a href="/releases/{html.escape(entry["name"])}">{html.escape(entry["name"])}</a> '
+                    f'<a href="{html.escape(entry["name"])}">{html.escape(entry["name"])}</a> '
                     f'<span class="meta">{entry["size"] / 1048576:.1f} MB{mark}</span></li>'
                 )
         if not rows:

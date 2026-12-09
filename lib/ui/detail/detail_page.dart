@@ -12,6 +12,7 @@ import '../../local_store.dart';
 import '../../models.dart';
 import '../app_scope.dart';
 import '../downloads/download_picker_page.dart';
+import '../player/docked_playback_bar.dart';
 import '../player/playback_handle.dart';
 import '../player/playback_page.dart';
 import '../shell/app_shell.dart';
@@ -192,6 +193,9 @@ class _DetailPageState extends State<DetailPage> {
   final _groupScroll = ScrollController();
   final _televisionDetail = GlobalKey<TelevisionDetailState>();
   bool _entered = false;
+  bool _preopenScheduled = false;
+  Object? _exceedsKey;
+  bool _exceedsCached = false;
   PlaybackHandle? _watched;
   late final bool _direct =
       !AppScope.of(context).television &&
@@ -338,7 +342,28 @@ class _DetailPageState extends State<DetailPage> {
         _watching ||
         !mounted ||
         !_ready ||
-        !details.allowed) {
+        !details.allowed ||
+        (AppScope.of(context).backgroundPlayback?.matchesDrama(
+              details.drama.id,
+              episodeCount: details.episodes.length,
+            ) ??
+            false)) {
+      return;
+    }
+    final routeAnimation = ModalRoute.of(context)?.animation;
+    if (!_autoplayPending &&
+        routeAnimation != null &&
+        !routeAnimation.isCompleted) {
+      if (_preopenScheduled) return;
+      _preopenScheduled = true;
+      void onStatus(AnimationStatus status) {
+        if (status != AnimationStatus.completed) return;
+        routeAnimation.removeStatusListener(onStatus);
+        _preopenScheduled = false;
+        if (mounted) _preopen();
+      }
+
+      routeAnimation.addStatusListener(onStatus);
       return;
     }
     final index = details.resumeIndex;
@@ -376,10 +401,31 @@ class _DetailPageState extends State<DetailPage> {
     }
     if (!mounted || !details.allowed) return false;
     final position = _startAt(index, resume: resume);
-    final handle = _handle ?? _open(index, position: position);
-    _handle = null;
-    handle.session.syncSeasons(details.seasons);
-    handle.session.start(index, position: position);
+    final background = AppScope.of(context).backgroundPlayback;
+    final docked = background?.takeMatching(
+      details.drama.id,
+      episodeCount: details.episodes.length,
+      index: index,
+      episodeNumber: episode.number,
+    );
+    final PlaybackHandle handle;
+    if (docked != null) {
+      _handle?.dispose();
+      _handle = null;
+      handle = docked;
+      handle.session.syncSeasons(details.seasons);
+      if (index != handle.session.index || !resume) {
+        handle.session.start(index, position: position);
+      } else if (handle.session.paused) {
+        handle.session.setPlaying(true);
+      }
+    } else {
+      background?.stop();
+      handle = _handle ?? _open(index, position: position);
+      _handle = null;
+      handle.session.syncSeasons(details.seasons);
+      handle.session.start(index, position: position);
+    }
     _watching = true;
     _watched = handle;
     final route = MaterialPageRoute<void>(
@@ -646,32 +692,38 @@ class _DetailPageState extends State<DetailPage> {
           ],
         ),
       ),
-      bottomNavigationBar: Material(
-        color: Theme.of(context).colorScheme.surfaceContainerLow,
-        child: SafeArea(
-          top: false,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
-            child: Row(
-              spacing: 12,
-              children: [
-                if (_canDownload)
-                  FocusRing(
-                    radius: m.button / 2,
-                    child: IconButton.filledTonal(
-                      tooltip: tr('下载选集'),
-                      onPressed: _ready ? _download : null,
-                      style: IconButton.styleFrom(
-                        minimumSize: Size.square(m.button),
+      bottomNavigationBar: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          DockedPlaybackBar(store: widget.store),
+          Material(
+            color: Theme.of(context).colorScheme.surfaceContainerLow,
+            child: SafeArea(
+              top: false,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
+                child: Row(
+                  spacing: 12,
+                  children: [
+                    if (_canDownload)
+                      FocusRing(
+                        radius: m.button / 2,
+                        child: IconButton.filledTonal(
+                          tooltip: tr('下载选集'),
+                          onPressed: _ready ? _download : null,
+                          style: IconButton.styleFrom(
+                            minimumSize: Size.square(m.button),
+                          ),
+                          icon: const Icon(Icons.download_rounded),
+                        ),
                       ),
-                      icon: const Icon(Icons.download_rounded),
-                    ),
-                  ),
-                Expanded(child: _playButton(details, m)),
-              ],
+                    Expanded(child: _playButton(details, m)),
+                  ],
+                ),
+              ),
             ),
           ),
-        ),
+        ],
       ),
     );
   }
@@ -989,45 +1041,43 @@ class _DetailPageState extends State<DetailPage> {
   Widget _followingHeadline(DramaDetails details, _Metrics m, double top) =>
       ConstrainedBox(
         constraints: BoxConstraints(minHeight: m.cover.height - top),
-        child: IntrinsicHeight(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _headline(details, m),
-              const Spacer(),
-              Padding(
-                padding: const EdgeInsets.only(top: 12),
-                child: Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    FollowPill(
-                      store: widget.store,
-                      drama: details.drama,
-                      height: m.follow,
-                    ),
-                    if (widget.store.canManageOtherFollows)
-                      FocusRing(
-                        radius: m.follow / 2,
-                        child: IconButton.filledTonal(
-                          tooltip: tr('为其他用户追剧'),
-                          onPressed: () => _manageOtherFollows(details.drama),
-                          style: IconButton.styleFrom(
-                            minimumSize: Size.square(m.follow),
-                            fixedSize: Size.square(m.follow),
-                          ),
-                          icon: Icon(
-                            Icons.group_add_outlined,
-                            size: m.follow * 0.48,
-                          ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            _headline(details, m),
+            Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  FollowPill(
+                    store: widget.store,
+                    drama: details.drama,
+                    height: m.follow,
+                  ),
+                  if (widget.store.canManageOtherFollows)
+                    FocusRing(
+                      radius: m.follow / 2,
+                      child: IconButton.filledTonal(
+                        tooltip: tr('为其他用户追剧'),
+                        onPressed: () => _manageOtherFollows(details.drama),
+                        style: IconButton.styleFrom(
+                          minimumSize: Size.square(m.follow),
+                          fixedSize: Size.square(m.follow),
+                        ),
+                        icon: Icon(
+                          Icons.group_add_outlined,
+                          size: m.follow * 0.48,
                         ),
                       ),
-                  ],
-                ),
+                    ),
+                ],
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       );
 
@@ -1152,15 +1202,19 @@ class _DetailPageState extends State<DetailPage> {
   }
 
   bool _exceeds(String text, TextStyle style, int maxLines, double width) {
+    final scaler = MediaQuery.textScalerOf(context);
+    final key = (text, style, maxLines, width, scaler);
+    if (key == _exceedsKey) return _exceedsCached;
     final painter = TextPainter(
       text: TextSpan(text: text, style: style),
       maxLines: maxLines,
       textDirection: Directionality.of(context),
-      textScaler: MediaQuery.textScalerOf(context),
+      textScaler: scaler,
     )..layout(maxWidth: width);
     final exceeds = painter.didExceedMaxLines;
     painter.dispose();
-    return exceeds;
+    _exceedsKey = key;
+    return _exceedsCached = exceeds;
   }
 
   Widget _warning(String text, _Metrics m) {
@@ -1244,13 +1298,20 @@ class _DetailPageState extends State<DetailPage> {
       );
 
   Widget _episodeError(DramaDetails details, bool autofocus) {
+    final unavailable = details.errorCode == 'source_unavailable';
     return StatusView(
       key: const ValueKey('error'),
-      title: details.error != null ? tr('剧集信息暂时不可用') : tr('暂时没有可播放的集数'),
-      message: details.error ?? tr('可以更新剧集信息后重试。'),
+      title: unavailable
+          ? tr('剧集已下架或不存在')
+          : details.error != null
+          ? tr('剧集信息暂时不可用')
+          : tr('暂时没有可播放的集数'),
+      message: unavailable
+          ? tr('该剧集可能已被下架或删除。')
+          : details.error ?? tr('可以更新剧集信息后重试。'),
       icon: Icons.error_outline_rounded,
-      action: tr('重试'),
-      onAction: details.load,
+      action: unavailable ? null : tr('重试'),
+      onAction: unavailable ? null : details.load,
       autofocus: autofocus,
     );
   }

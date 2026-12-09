@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 
+import '../../android_exo_player.dart';
 import '../../app_language.dart';
 import '../../media_controls.dart';
 import '../../playback_preferences.dart';
@@ -92,6 +93,7 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
   double? _seekTarget;
   Timer? _seekTimer;
   Player? _bound;
+  final _textWidthCache = <(String, bool, TextScaler), double>{};
 
   PlaybackSession get _session => widget.handle.session;
 
@@ -122,13 +124,8 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
         final target = _seekTarget;
         if (target != null && (position.inMilliseconds - target).abs() < 1000) {
           _endSeek();
+          _refresh();
         }
-        if (_controlsVisible) _refresh();
-      }),
-    );
-    _subscriptions.add(
-      stream.buffer.listen((_) {
-        if (_controlsVisible) _refresh();
       }),
     );
     for (final changes in [stream.duration, stream.buffering, stream.volume]) {
@@ -410,17 +407,35 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
     _session.endBoost();
   }
 
+  void _saveFailed() {
+    if (!mounted) return;
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(tr('播放偏好未能保存，请重试'))));
+  }
+
   Future<void> _change(Future<void> Function() change) async {
     _close();
     widget.onSurface();
     try {
       await change();
     } catch (_) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(tr('播放偏好未能保存，请重试'))));
+      _saveFailed();
     }
+  }
+
+  Future<void> _openDanmakuSettings() async {
+    _close();
+    _hideTimer?.cancel();
+    _overBar = false;
+    await showDanmakuSettingsDrawer(
+      context,
+      session: _session,
+      onFailure: _saveFailed,
+    );
+    if (!mounted) return;
+    widget.onSurface();
+    _scheduleHide();
   }
 
   @override
@@ -439,11 +454,13 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
         child: Stack(
           fit: StackFit.expand,
           children: [
-            PlayerVideo(
-              key: ValueKey(_session.player),
-              handle: widget.handle,
-              player: _session.player,
-              fit: _session.videoFit,
+            RepaintBoundary(
+              child: PlayerVideo(
+                key: ValueKey(_session.player),
+                handle: widget.handle,
+                player: _session.player,
+                fit: _session.videoFit,
+              ),
             ),
             DanmakuOverlay(
               controller: _session.danmaku,
@@ -512,18 +529,22 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
               scaleFrom: .9,
               child: _streak != 0 ? _streakBadge() : null,
             ),
-            IgnorePointer(
-              ignoring: !visible,
-              child: ExcludeFocus(
-                excluding: !visible,
-                child: AnimatedOpacity(
-                  opacity: visible ? 1 : 0,
-                  duration: state.playing
-                      ? const Duration(milliseconds: 180)
-                      : Duration.zero,
-                  child: Listener(
-                    onPointerDown: widget.touch ? (_) => _scheduleHide() : null,
-                    child: _controls(context),
+            RepaintBoundary(
+              child: IgnorePointer(
+                ignoring: !visible,
+                child: ExcludeFocus(
+                  excluding: !visible,
+                  child: AnimatedOpacity(
+                    opacity: visible ? 1 : 0,
+                    duration: state.playing
+                        ? const Duration(milliseconds: 180)
+                        : Duration.zero,
+                    child: Listener(
+                      onPointerDown: widget.touch
+                          ? (_) => _scheduleHide()
+                          : null,
+                      child: _controls(context, visible),
+                    ),
                   ),
                 ),
               ),
@@ -651,14 +672,7 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
     );
   }
 
-  Widget _controls(BuildContext context) {
-    final state = _session.player.state;
-    final duration = state.duration;
-    final max = duration.inMilliseconds > 0
-        ? duration.inMilliseconds.toDouble()
-        : 1.0;
-    final position = (_seekValue ?? state.position.inMilliseconds.toDouble())
-        .clamp(0.0, max);
+  Widget _controls(BuildContext context, bool visible) {
     final colors = Theme.of(context).colorScheme;
     return Stack(
       fit: StackFit.expand,
@@ -694,52 +708,11 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
           right: 6,
           bottom: 52,
           height: 28,
-          child: SliderTheme(
-            data: SliderTheme.of(context).copyWith(
-              trackHeight: 4,
-              activeTrackColor: colors.primary,
-              thumbColor: colors.primary,
-              inactiveTrackColor: Colors.white.withValues(alpha: .25),
-              secondaryActiveTrackColor: Colors.white.withValues(alpha: .4),
-              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 8),
-              overlayShape: const RoundSliderOverlayShape(overlayRadius: 14),
-            ),
-            child: ContainedSlider(
-              slider: Slider(
-                value: position,
-                max: max,
-                secondaryTrackValue: state.buffer.inMilliseconds
-                    .toDouble()
-                    .clamp(0.0, max),
-                semanticFormatterCallback: (value) =>
-                    formatClock(Duration(milliseconds: value.round())),
-                onChangeStart: _session.ready && duration > Duration.zero
-                    ? (_) {
-                        _hideTimer?.cancel();
-                        _seekTimer?.cancel();
-                        _seekTarget = null;
-                      }
-                    : null,
-                onChanged: _session.ready && duration > Duration.zero
-                    ? (value) => setState(() => _seekValue = value)
-                    : null,
-                onChangeEnd: (value) {
-                  if (_session.ready && duration > Duration.zero) {
-                    _seekTarget = value;
-                    _seekTimer?.cancel();
-                    _seekTimer = Timer(const Duration(seconds: 2), () {
-                      if (mounted) setState(_endSeek);
-                    });
-                    unawaited(
-                      _session.seekTo(Duration(milliseconds: value.round())),
-                    );
-                  } else {
-                    setState(_endSeek);
-                  }
-                  widget.onSurface();
-                  _scheduleHide();
-                },
-              ),
+          child: RepaintBoundary(
+            child: PlaybackProgressBuilder(
+              player: _session.player,
+              active: visible,
+              builder: (context) => _slider(context, colors),
             ),
           ),
         ),
@@ -750,7 +723,7 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
           height: 48,
           child: LayoutBuilder(
             builder: (context, constraints) =>
-                _toolbar(context, position, constraints.maxWidth),
+                _toolbar(context, constraints.maxWidth, visible),
           ),
         ),
         if (widget.fullscreen &&
@@ -764,14 +737,75 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
                 spacing: 12,
                 children: [
                   if (_session.preferences.showNetworkSpeed)
-                    NetworkSpeedText(session: _session, style: _statusStyle),
+                    NetworkSpeedText(
+                      session: _session,
+                      active: visible,
+                      style: _statusStyle,
+                    ),
                   if (_session.preferences.showClock)
-                    const ClockText(style: _statusStyle),
+                    ClockText(style: _statusStyle, active: visible),
                 ],
               ),
             ),
           ),
       ],
+    );
+  }
+
+  Widget _slider(BuildContext context, ColorScheme colors) {
+    final state = _session.player.state;
+    final duration = state.duration;
+    final max = duration.inMilliseconds > 0
+        ? duration.inMilliseconds.toDouble()
+        : 1.0;
+    final position = (_seekValue ?? state.position.inMilliseconds.toDouble())
+        .clamp(0.0, max);
+    return SliderTheme(
+      data: SliderTheme.of(context).copyWith(
+        trackHeight: 4,
+        activeTrackColor: colors.primary,
+        thumbColor: colors.primary,
+        inactiveTrackColor: Colors.white.withValues(alpha: .25),
+        secondaryActiveTrackColor: Colors.white.withValues(alpha: .4),
+        thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 8),
+        overlayShape: const RoundSliderOverlayShape(overlayRadius: 14),
+      ),
+      child: ContainedSlider(
+        slider: Slider(
+          value: position,
+          max: max,
+          secondaryTrackValue: state.buffer.inMilliseconds.toDouble().clamp(
+            0.0,
+            max,
+          ),
+          semanticFormatterCallback: (value) =>
+              formatClock(Duration(milliseconds: value.round())),
+          onChangeStart: _session.ready && duration > Duration.zero
+              ? (_) {
+                  _hideTimer?.cancel();
+                  _seekTimer?.cancel();
+                  _seekTarget = null;
+                }
+              : null,
+          onChanged: _session.ready && duration > Duration.zero
+              ? (value) => setState(() => _seekValue = value)
+              : null,
+          onChangeEnd: (value) {
+            if (_session.ready && duration > Duration.zero) {
+              _seekTarget = value;
+              _seekTimer?.cancel();
+              _seekTimer = Timer(const Duration(seconds: 2), () {
+                if (mounted) setState(_endSeek);
+              });
+              unawaited(_session.seekTo(Duration(milliseconds: value.round())));
+            } else {
+              setState(_endSeek);
+            }
+            widget.onSurface();
+            _scheduleHide();
+          },
+        ),
+      ),
     );
   }
 
@@ -790,41 +824,47 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
     fontWeight: bold ? FontWeight.w700 : FontWeight.w500,
   );
 
-  double _textWidth(String text, TextStyle style) {
+  double _textWidth(String text, TextStyle style, {bool bold = false}) {
+    final scaler = MediaQuery.textScalerOf(context);
+    final key = (text, bold, scaler);
+    final cached = _textWidthCache[key];
+    if (cached != null) return cached;
+    if (_textWidthCache.length > 64) _textWidthCache.clear();
     final painter = TextPainter(
       text: TextSpan(
         text: text,
         style: DefaultTextStyle.of(context).style.merge(style),
       ),
       textDirection: TextDirection.ltr,
-      textScaler: MediaQuery.textScalerOf(context),
+      textScaler: scaler,
       maxLines: 1,
     )..layout();
-    final width = painter.width;
+    final width = painter.width.ceilToDouble();
     painter.dispose();
-    return width.ceilToDouble();
+    return _textWidthCache[key] = width;
   }
 
   double _textSlot(String text, {bool bold = false}) {
-    final width = _textWidth(text, _textButtonStyle(bold)) + 28;
+    final width = _textWidth(text, _textButtonStyle(bold), bold: bold) + 28;
     return width < 64 ? 64 : width;
   }
 
-  Widget _toolbar(BuildContext context, double position, double width) {
+  Widget _toolbar(BuildContext context, double width, bool visible) {
     final colors = Theme.of(context).colorScheme;
     final state = _session.player.state;
     final playing = state.playing;
     final ready = _session.ready;
     final sleeping = _session.sleepAt != null || _session.sleepAtEpisodeEnd;
-    final clock =
-        '${formatClock(Duration(milliseconds: position.round()))} / ${formatClock(state.duration)}';
+    final clockSample = state.duration.inSeconds >= 3600
+        ? '0:00:00 / ${formatClock(state.duration)}'
+        : '00:00 / ${formatClock(state.duration)}';
     final clockStyle = TextStyle(
       fontSize: 13,
       color: Colors.white.withValues(alpha: .86),
       fontFeatures: const [FontFeature.tabularFigures()],
     );
     final speed = '${_session.speed}x';
-    var room = width - _iconSlot * 4 - 8 - _textWidth(clock, clockStyle);
+    var room = width - _iconSlot * 4 - 8 - _textWidth(clockSample, clockStyle);
     bool fits(double slot) {
       if (room < slot) {
         room = 0;
@@ -839,10 +879,12 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
     final showWide = !widget.touch && !widget.fullscreen && fits(_iconSlot);
     final showDanmaku = _session.danmakuSupported && fits(_iconSlot + 4);
     final showVolume = !widget.touch && fits(_iconSlot);
+    final showDanmakuSettings = showDanmaku && fits(_iconSlot);
     final showFit = !_session.audio && fits(_iconSlot);
     final showMiniWindow = widget.onMiniWindow != null && fits(_iconSlot);
     final showSleep = fits(_iconSlot);
-    final showBackground = MediaControls.supported && fits(_iconSlot);
+    final showBackground =
+        MediaControls.backgroundToggleSupported && fits(_iconSlot);
     final showCast = castSupported && fits(_iconSlot);
     return Row(
       children: [
@@ -857,6 +899,7 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
           ready ? _session.togglePlayback : null,
           size: 48,
           iconSize: 30,
+          animated: true,
         ),
         _icon(
           Icons.skip_next_rounded,
@@ -864,7 +907,22 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
           _session.hasNext ? () => unawaited(_session.next()) : null,
         ),
         const SizedBox(width: 8),
-        Text(clock, maxLines: 1, style: clockStyle),
+        PlaybackProgressBuilder(
+          player: _session.player,
+          active: visible,
+          listenBuffer: false,
+          builder: (context) {
+            final current = _session.player.state;
+            final position = _seekValue != null
+                ? Duration(milliseconds: _seekValue!.round())
+                : current.position;
+            return Text(
+              '${formatClock(position)} / ${formatClock(current.duration)}',
+              maxLines: 1,
+              style: clockStyle,
+            );
+          },
+        ),
         if (showDanmaku) ...[
           const SizedBox(width: 4),
           _icon(
@@ -874,7 +932,14 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
             _session.danmakuEnabled ? tr('关闭弹幕') : tr('打开弹幕'),
             () => _change(_session.toggleDanmaku),
             color: _session.danmakuEnabled ? colors.primary : null,
+            animated: true,
           ),
+          if (showDanmakuSettings)
+            _icon(
+              Icons.tune_rounded,
+              tr('弹幕设置'),
+              () => unawaited(_openDanmakuSettings()),
+            ),
         ],
         const Spacer(),
         if (showQuality)
@@ -914,6 +979,7 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
               sleepTimerLabel(_session),
               () => _open(_Popup.sleep),
               color: sleeping ? colors.primary : null,
+              animated: true,
             ),
           ),
         if (showBackground)
@@ -930,6 +996,7 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
               }),
             ),
             color: _session.backgroundPlayback ? colors.primary : null,
+            animated: true,
           ),
         if (showVolume)
           _popupTarget(
@@ -940,6 +1007,7 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
                   : Icons.volume_up_rounded,
               state.volume == 0 ? tr('取消静音') : tr('静音'),
               () => _session.toggleMute(),
+              animated: true,
             ),
           ),
         if (showMiniWindow)
@@ -966,6 +1034,7 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
               : Icons.fullscreen_rounded,
           widget.fullscreen ? tr('退出全屏') : tr('全屏'),
           widget.onFullscreen,
+          animated: true,
         ),
       ],
     );
@@ -990,50 +1059,57 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
     double size = 44,
     double iconSize = 24,
     Color? color,
-  }) => Semantics(
-    label: label,
-    button: true,
-    excludeSemantics: true,
-    child: _HoverScale(
-      enabled: onPressed != null,
-      child: IconButton(
-        onPressed: onPressed,
-        icon: ToggleIconSwitcher(child: Icon(icon, key: ValueKey(icon))),
-        iconSize: iconSize,
-        color: color ?? Colors.white,
-        disabledColor: Colors.white.withValues(alpha: .36),
-        style: IconButton.styleFrom(
-          fixedSize: Size.square(size),
-          overlayColor: Colors.transparent,
-        ),
+    bool animated = false,
+  }) {
+    final button = IconButton(
+      onPressed: onPressed,
+      icon: animated
+          ? ToggleIconSwitcher(child: Icon(icon, key: ValueKey(icon)))
+          : Icon(icon),
+      iconSize: iconSize,
+      color: color ?? Colors.white,
+      disabledColor: Colors.white.withValues(alpha: .36),
+      style: IconButton.styleFrom(
+        fixedSize: Size.square(size),
+        overlayColor: Colors.transparent,
       ),
-    ),
-  );
+    );
+    return Semantics(
+      label: label,
+      button: true,
+      excludeSemantics: true,
+      child: widget.touch
+          ? button
+          : _HoverScale(enabled: onPressed != null, child: button),
+    );
+  }
 
   Widget _text(
     String text,
     String label,
     VoidCallback? onPressed, {
     bool bold = false,
-  }) => Semantics(
-    label: label,
-    button: true,
-    child: _HoverScale(
-      enabled: onPressed != null,
-      child: TextButton(
-        onPressed: onPressed,
-        style: TextButton.styleFrom(
-          fixedSize: const Size.fromHeight(40),
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          foregroundColor: Colors.white,
-          disabledForegroundColor: Colors.white.withValues(alpha: .6),
-          overlayColor: Colors.transparent,
-          textStyle: _textButtonStyle(bold),
-        ),
-        child: Text(text),
+  }) {
+    final button = TextButton(
+      onPressed: onPressed,
+      style: TextButton.styleFrom(
+        fixedSize: const Size.fromHeight(40),
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        foregroundColor: Colors.white,
+        disabledForegroundColor: Colors.white.withValues(alpha: .6),
+        overlayColor: Colors.transparent,
+        textStyle: _textButtonStyle(bold),
       ),
-    ),
-  );
+      child: Text(text),
+    );
+    return Semantics(
+      label: label,
+      button: true,
+      child: widget.touch
+          ? button
+          : _HoverScale(enabled: onPressed != null, child: button),
+    );
+  }
 
   Widget _popupBody(BuildContext context, _Popup popup) {
     final body = switch (popup) {
@@ -1241,10 +1317,14 @@ class PlaybackProgressBuilder extends StatefulWidget {
     required this.player,
     required this.builder,
     this.active = true,
+    this.listenBuffer = true,
+    this.minInterval = Duration.zero,
   });
   final Player player;
   final WidgetBuilder builder;
   final bool active;
+  final bool listenBuffer;
+  final Duration minInterval;
 
   @override
   State<PlaybackProgressBuilder> createState() =>
@@ -1253,6 +1333,8 @@ class PlaybackProgressBuilder extends StatefulWidget {
 
 class _PlaybackProgressBuilderState extends State<PlaybackProgressBuilder> {
   final List<StreamSubscription<Duration>> _subscriptions = [];
+  final Stopwatch _throttle = Stopwatch();
+  AndroidExoPlayer? _highFreqTarget;
 
   @override
   void initState() {
@@ -1264,7 +1346,9 @@ class _PlaybackProgressBuilderState extends State<PlaybackProgressBuilder> {
   void didUpdateWidget(PlaybackProgressBuilder oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.player, widget.player) ||
-        oldWidget.active != widget.active) {
+        oldWidget.active != widget.active ||
+        oldWidget.listenBuffer != widget.listenBuffer ||
+        oldWidget.minInterval != widget.minInterval) {
       _listen();
     }
   }
@@ -1278,17 +1362,41 @@ class _PlaybackProgressBuilderState extends State<PlaybackProgressBuilder> {
   void _listen() {
     _cancel();
     if (!widget.active) return;
+    if (widget.minInterval < const Duration(seconds: 1)) {
+      final platform = widget.player.platform;
+      if (platform is AndroidExoPlayer) {
+        _highFreqTarget = platform;
+        platform.addProgressConsumer();
+      }
+    }
     final stream = widget.player.stream;
-    for (final changes in [stream.position, stream.buffer]) {
-      _subscriptions.add(
-        changes.listen((_) {
-          if (mounted) setState(() {});
-        }),
-      );
+    final streams = [stream.position, if (widget.listenBuffer) stream.buffer];
+    for (final changes in streams) {
+      _subscriptions.add(changes.listen(_onProgress));
     }
   }
 
+  void _onProgress(Duration _) {
+    if (!mounted) return;
+    final interval = widget.minInterval;
+    if (interval > Duration.zero) {
+      if (_throttle.isRunning && _throttle.elapsed < interval) return;
+      _throttle
+        ..reset()
+        ..start();
+    }
+    setState(() {});
+  }
+
   void _cancel() {
+    final target = _highFreqTarget;
+    if (target != null) {
+      _highFreqTarget = null;
+      target.removeProgressConsumer();
+    }
+    _throttle
+      ..stop()
+      ..reset();
     for (final subscription in _subscriptions) {
       unawaited(subscription.cancel());
     }

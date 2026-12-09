@@ -10,6 +10,7 @@ import '../app_build.dart';
 import '../app_device.dart';
 import '../app_language.dart';
 import '../background_downloads.dart';
+import '../background_playback.dart';
 import '../content_translation.dart';
 import '../core_bridge.dart';
 import '../local_store.dart';
@@ -60,7 +61,11 @@ class _DuanjuAppState extends State<DuanjuApp> with WidgetsBindingObserver {
   CoverBlur? _coverBlur;
   late (ThemeData, ThemeData) _themes;
   WebDavSyncController? _webDavSync;
+  final _backgroundPlayback = BackgroundPlaybackController();
   String? _syncedLanguage;
+  (String, int)? _syncedIncognito;
+  bool? _syncedTranslating;
+  bool? _syncedHighlightTelevision;
 
   @override
   void initState() {
@@ -90,6 +95,7 @@ class _DuanjuAppState extends State<DuanjuApp> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _backgroundPlayback.dispose();
     _webDavSync?.dispose();
     FocusManager.instance
       ..removeEarlyKeyEventHandler(_blockKeyboardFocus)
@@ -102,6 +108,7 @@ class _DuanjuAppState extends State<DuanjuApp> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    _backgroundPlayback.syncAppLifecycle(state);
     if (state == AppLifecycleState.resumed) {
       _loadSystemColor();
       _webDavSync?.onResumed();
@@ -284,11 +291,13 @@ class _DuanjuAppState extends State<DuanjuApp> with WidgetsBindingObserver {
     return false;
   }
 
+  static final _noListenable = Listenable.merge(const []);
+
   @override
   Widget build(BuildContext context) {
     final store = widget.store;
     return ListenableBuilder(
-      listenable: Listenable.merge([?store]),
+      listenable: store?.appConfig ?? _noListenable,
       builder: (_, _) => _application(store),
     );
   }
@@ -321,20 +330,42 @@ class _DuanjuAppState extends State<DuanjuApp> with WidgetsBindingObserver {
       _syncedLanguage = language;
       unawaited(BackgroundDownloads.syncLanguage(language));
     }
+    if (store != null) {
+      final incognito = (
+        store.locked ? 'off' : store.incognitoBrowse,
+        store.profileEpoch,
+      );
+      if (incognito != _syncedIncognito) {
+        final previous = _syncedIncognito;
+        _syncedIncognito = incognito;
+        final clear =
+            previous != null &&
+            (previous.$2 != incognito.$2 ||
+                (previous.$1 != 'off' && previous.$1 != incognito.$1));
+        unawaited(
+          widget.repository
+              .syncIncognito(incognito.$1, clear: clear)
+              .catchError((Object _) {}),
+        );
+      }
+    }
     final translating =
         englishActive &&
         ContentTranslation.supported &&
         (store?.translateContent ?? false);
-    WidgetsBinding.instance.addPostFrameCallback(
-      (_) => contentTranslation.sync(
-        translating,
-        onMissingModel: store == null
-            ? null
-            : () => unawaited(
-                store.setTranslateContent(false).catchError((_) {}),
-              ),
-      ),
-    );
+    if (translating != _syncedTranslating) {
+      _syncedTranslating = translating;
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => contentTranslation.sync(
+          translating,
+          onMissingModel: store == null
+              ? null
+              : () => unawaited(
+                  store.setTranslateContent(false).catchError((_) {}),
+                ),
+        ),
+      );
+    }
     _resetRoutes(store);
     final formFactor = switch (store?.displayMode) {
       'television' => FormFactor.television,
@@ -348,6 +379,18 @@ class _DuanjuAppState extends State<DuanjuApp> with WidgetsBindingObserver {
       unawaited(AppDevice.setTelevisionMode(television));
     }
     _television = television;
+    if (_backgroundPlayback.active) {
+      final locked =
+          store == null || store.locked || store.acceptedTerms < termsVersion;
+      final profileEpoch = store?.profileEpoch;
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _backgroundPlayback.syncEnvironment(
+          locked: locked,
+          television: television,
+          profileEpoch: profileEpoch,
+        ),
+      );
+    }
     if (store != null) {
       _coverBlur ??= store.blurCoversButton
           ? CoverBlur.values.byName(store.blurCoversLaunch)
@@ -372,11 +415,14 @@ class _DuanjuAppState extends State<DuanjuApp> with WidgetsBindingObserver {
         ),
       );
     }
-    WidgetsBinding.instance.addPostFrameCallback(
-      (_) => FocusManager.instance.highlightStrategy = television
-          ? FocusHighlightStrategy.alwaysTraditional
-          : FocusHighlightStrategy.alwaysTouch,
-    );
+    if (television != _syncedHighlightTelevision) {
+      _syncedHighlightTelevision = television;
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => FocusManager.instance.highlightStrategy = television
+            ? FocusHighlightStrategy.alwaysTraditional
+            : FocusHighlightStrategy.alwaysTouch,
+      );
+    }
     return MaterialApp(
       navigatorKey: _navigator,
       title: appName,
@@ -405,6 +451,7 @@ class _DuanjuAppState extends State<DuanjuApp> with WidgetsBindingObserver {
             child: AppScope(
               repository: widget.repository,
               webDavSync: _webDavSync,
+              backgroundPlayback: _backgroundPlayback,
               formFactor: formFactor,
               systemColorAvailable: _systemColor != null,
               version: widget.version,

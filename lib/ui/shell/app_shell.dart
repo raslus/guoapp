@@ -17,6 +17,7 @@ import '../explore/source_actions.dart';
 import '../follow/follow_page.dart';
 import '../history/history_page.dart';
 import '../mine/mine_page.dart';
+import '../player/docked_playback_bar.dart';
 import '../update_prompt.dart';
 import '../modules/module_install.dart';
 import '../widgets/bar_button.dart';
@@ -102,7 +103,7 @@ class AppShell extends StatefulWidget {
   State<AppShell> createState() => AppShellState();
 }
 
-class AppShellState extends State<AppShell> {
+class AppShellState extends State<AppShell> with WidgetsBindingObserver {
   final _navigators = [
     for (final _ in AppTab.values) GlobalKey<NavigatorState>(),
   ];
@@ -118,9 +119,11 @@ class AppShellState extends State<AppShell> {
   final _scrollClock = Stopwatch()..start();
   var _scrollVelocity = VelocityTracker.withKind(PointerDeviceKind.touch);
   late var _tab = widget.store.canBrowse ? AppTab.explore : AppTab.follow;
+  late final _visitedTabs = <AppTab>{_tab};
   var _headerFocused = false;
   FocusNode? _lastFocus;
   Timer? _exitWindow;
+  Timer? _startupTimer;
   DownloadOverview? _downloads;
   DownloadConverter? _converter;
   MergeQueue? _merges;
@@ -139,24 +142,35 @@ class AppShellState extends State<AppShell> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     FocusManager.instance.addListener(_followFocus);
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
-      startBackgroundStartupTasks(context, widget.store);
       try {
         await offerRestoredModules(context, widget.store);
       } catch (_) {}
-      if (mounted) await runStartupChecks(context, widget.store);
+      if (!mounted) return;
+      _startupTimer = Timer(const Duration(seconds: 2), () {
+        if (!mounted) return;
+        unawaited(runStartupChecks(context, widget.store));
+      });
     });
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _downloads ??= DownloadOverview(
-      AppScope.of(context).repository,
-      widget.store,
-    );
+    if (_downloads == null) {
+      final overview = DownloadOverview(
+        AppScope.of(context).repository,
+        widget.store,
+      );
+      final lifecycle = WidgetsBinding.instance.lifecycleState;
+      if (lifecycle != null && lifecycle != AppLifecycleState.resumed) {
+        overview.setForeground(false);
+      }
+      _downloads = overview;
+    }
     _converter ??= DownloadConverter(
       AppScope.of(context).repository,
       _downloads!,
@@ -170,7 +184,22 @@ class AppShellState extends State<AppShell> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    switch (state) {
+      case AppLifecycleState.resumed:
+        _downloads?.setForeground(true);
+        _followUpdater?.trigger(delay: const Duration(seconds: 3));
+      case AppLifecycleState.inactive:
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.paused:
+      case AppLifecycleState.detached:
+        _downloads?.setForeground(false);
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     FocusManager.instance.removeListener(_followFocus);
     for (final node in _tabFocus) {
       node.dispose();
@@ -183,6 +212,7 @@ class AppShellState extends State<AppShell> {
     _header.dispose();
     _barsShown.dispose();
     _exitWindow?.cancel();
+    _startupTimer?.cancel();
     _converter?.dispose();
     _merges?.dispose();
     _downloads?.dispose();
@@ -203,7 +233,9 @@ class AppShellState extends State<AppShell> {
 
   void _select(AppTab tab) {
     _barsShown.value = true;
+    _visitedTabs.add(tab);
     setState(() => _tab = tab);
+    if (tab == AppTab.follow) _followUpdater?.trigger();
   }
 
   bool _scrolled(ScrollNotification notification) {
@@ -213,17 +245,17 @@ class AppShellState extends State<AppShell> {
       _scrollVelocity = VelocityTracker.withKind(PointerDeviceKind.touch);
     }
     if (metrics.pixels <= metrics.minScrollExtent) {
-      _barsShown.value = true;
+      if (!_barsShown.value) _barsShown.value = true;
     } else if (notification is ScrollUpdateNotification &&
         !metrics.outOfRange) {
-      _scrollVelocity.addPosition(
-        _scrollClock.elapsed,
-        Offset(0, metrics.pixels),
-      );
       final delta = notification.scrollDelta ?? 0;
       if (delta > 0) {
-        _barsShown.value = false;
-      } else if (delta < 0) {
+        if (_barsShown.value) _barsShown.value = false;
+      } else if (delta < 0 && !_barsShown.value) {
+        _scrollVelocity.addPosition(
+          _scrollClock.elapsed,
+          Offset(0, metrics.pixels),
+        );
         final velocity =
             _scrollVelocity.getVelocityEstimate()?.pixelsPerSecond.dy ?? 0;
         if (-velocity >= _revealVelocity) _barsShown.value = true;
@@ -309,6 +341,7 @@ class AppShellState extends State<AppShell> {
     AppTab.explore => ExplorePage(key: _explore, store: widget.store),
     AppTab.follow => FollowPage(
       store: widget.store,
+      updater: _followUpdater,
       entryFocus: _followEntry,
       onExitUp: _tabFocus[AppTab.follow.index].requestFocus,
     ),
@@ -329,6 +362,7 @@ class AppShellState extends State<AppShell> {
     final tabs = _tabs;
     final home = tabs.first;
     if (!tabs.contains(_tab)) _tab = home;
+    _visitedTabs.add(_tab);
     final stack = NotificationListener<NavigationNotification>(
       onNotification: (_) {
         setState(() {});
@@ -338,24 +372,29 @@ class AppShellState extends State<AppShell> {
         index: _tab.index,
         children: [
           for (final tab in AppTab.values)
-            if (tab == AppTab.explore && !widget.store.canBrowse)
+            if ((tab == AppTab.explore && !widget.store.canBrowse) ||
+                !_visitedTabs.contains(tab))
               const SizedBox.shrink()
             else
-              _TabFade(
-                selected: tab == _tab,
-                child: Navigator(
-                  key: _navigators[tab.index],
-                  routeTraversalEdgeBehavior: TraversalEdgeBehavior.parentScope,
-                  routeDirectionalTraversalEdgeBehavior:
-                      TraversalEdgeBehavior.parentScope,
-                  onGenerateInitialRoutes: (_, _) => [
-                    MaterialPageRoute<void>(
-                      builder: (_) => PrimaryScrollController(
-                        controller: _tabScrolls[tab.index],
-                        child: _root(tab),
+              TickerMode(
+                enabled: tab == _tab,
+                child: _TabFade(
+                  selected: tab == _tab,
+                  child: Navigator(
+                    key: _navigators[tab.index],
+                    routeTraversalEdgeBehavior:
+                        TraversalEdgeBehavior.parentScope,
+                    routeDirectionalTraversalEdgeBehavior:
+                        TraversalEdgeBehavior.parentScope,
+                    onGenerateInitialRoutes: (_, _) => [
+                      MaterialPageRoute<void>(
+                        builder: (_) => PrimaryScrollController(
+                          controller: _tabScrolls[tab.index],
+                          child: _root(tab),
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
         ],
@@ -383,25 +422,39 @@ class AppShellState extends State<AppShell> {
               onNotification: _scrolled,
               child: pages,
             ),
-            bottomNavigationBar: covered
-                ? null
-                : HideOnScroll(
-                    alignment: Alignment.topCenter,
-                    child: NavigationBar(
-                      height: 72,
-                      selectedIndex: tabs.indexOf(_tab),
-                      onDestinationSelected: (index) => _tap(tabs[index]),
-                      destinations: [
-                        for (final tab in tabs)
-                          NavigationDestination(
-                            key: ValueKey('nav-${tab.name}'),
-                            icon: _badged(tab, Icon(tab.icon)),
-                            selectedIcon: _badged(tab, Icon(tab.selectedIcon)),
-                            label: tab.label,
-                          ),
-                      ],
-                    ),
+            bottomNavigationBar: ValueListenableBuilder<bool>(
+              valueListenable: _barsShown,
+              builder: (context, shown, _) => Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  DockedPlaybackBar(
+                    store: widget.store,
+                    bottomInset: covered || !shown,
                   ),
+                  if (!covered)
+                    HideOnScroll(
+                      alignment: Alignment.topCenter,
+                      child: NavigationBar(
+                        height: 72,
+                        selectedIndex: tabs.indexOf(_tab),
+                        onDestinationSelected: (index) => _tap(tabs[index]),
+                        destinations: [
+                          for (final tab in tabs)
+                            NavigationDestination(
+                              key: ValueKey('nav-${tab.name}'),
+                              icon: _badged(tab, Icon(tab.icon)),
+                              selectedIcon: _badged(
+                                tab,
+                                Icon(tab.selectedIcon),
+                              ),
+                              label: tab.label,
+                            ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ),
           ),
         ),
         FormFactor.pad || FormFactor.window => _wide(pages),
@@ -506,7 +559,12 @@ class AppShellState extends State<AppShell> {
                 builder: (body) => MediaQuery.removePadding(
                   context: body,
                   removeLeft: true,
-                  child: pages,
+                  child: Column(
+                    children: [
+                      Expanded(child: pages),
+                      DockedPlaybackBar(store: widget.store, bottomInset: true),
+                    ],
+                  ),
                 ),
               ),
             ),

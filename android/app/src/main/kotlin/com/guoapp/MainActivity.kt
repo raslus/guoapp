@@ -293,12 +293,36 @@ class MainActivity : FlutterActivity() {
         )
     }
 
+    private fun preferHighRefreshRate() {
+        if (televisionMode || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        val currentDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay
+        } ?: return
+        val current = currentDisplay.mode ?: return
+        val best = currentDisplay.supportedModes
+            .filter {
+                it.physicalWidth == current.physicalWidth &&
+                    it.physicalHeight == current.physicalHeight
+            }
+            .maxByOrNull { it.refreshRate }
+            ?: return
+        if (best.modeId != window.attributes.preferredDisplayModeId) {
+            val params = window.attributes
+            params.preferredDisplayModeId = best.modeId
+            window.attributes = params
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         televisionMode = if (savedInstanceState?.containsKey("duanju.televisionMode") == true) {
             savedInstanceState.getBoolean("duanju.televisionMode")
         } else isTelevisionDevice()
         super.onCreate(savedInstanceState)
         if (televisionMode) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        else preferHighRefreshRate()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             window.isNavigationBarContrastEnforced = false
             window.isStatusBarContrastEnforced = false
@@ -380,13 +404,23 @@ class MainActivity : FlutterActivity() {
         mediaControls = MediaControls(this, flutterEngine.dartExecutor.binaryMessenger)
         exoPlayer?.dispose()
         exoPlayer = ExoPlayerBridge(this, flutterEngine.dartExecutor.binaryMessenger, flutterEngine.renderer)
+        flutterEngine.platformViewsController.registry.registerViewFactory(
+            ExoSurfaceViewFactory.VIEW_TYPE,
+            ExoSurfaceViewFactory { exoPlayer },
+        )
         deviceChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "duanju/device")
             .also { channel ->
                 channel.setMethodCallHandler { call, result ->
                     when (call.method) {
                         "deviceInfo" -> {
                             val version = packageManager.getPackageInfo(packageName, 0).versionName
-                            result.success(mapOf("television" to isTelevisionDevice(), "version" to version))
+                            result.success(
+                                mapOf(
+                                    "television" to isTelevisionDevice(),
+                                    "version" to version,
+                                    "compatibleRendering" to compatibleRendering(),
+                                ),
+                            )
                         }
                         "setTelevisionMode" -> {
                             val enabled = call.argument<Boolean>("enabled")

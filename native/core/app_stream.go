@@ -22,6 +22,23 @@ import (
 	"time"
 )
 
+const streamCopyBufferSize = 128 << 10
+
+var streamCopyBufferPool = sync.Pool{
+	New: func() any { return new([streamCopyBufferSize]byte) },
+}
+
+type streamWriterOnly struct{ io.Writer }
+type streamReaderOnly struct{ io.Reader }
+
+func getStreamCopyBuffer() *[streamCopyBufferSize]byte {
+	return streamCopyBufferPool.Get().(*[streamCopyBufferSize]byte)
+}
+
+func putStreamCopyBuffer(buf *[streamCopyBufferSize]byte) {
+	streamCopyBufferPool.Put(buf)
+}
+
 type nativeStreamAsset struct {
 	kind        string
 	address     string
@@ -34,21 +51,23 @@ type nativeStreamAsset struct {
 }
 
 type nativeStreamSession struct {
-	origin       string
-	credentials  *MediaCredentials
-	source       string
-	mu           sync.Mutex
-	assets       map[string]nativeStreamAsset
-	referer      string
-	key          []byte
-	ctx          context.Context
-	cancel       context.CancelFunc
-	lastUsed     time.Time
-	diagnosticID string
-	cencKey      []byte
-	cencAuto     bool
-	cencMu       sync.Mutex
-	cenc         *cencLayout
+	origin          string
+	credentials     *MediaCredentials
+	source          string
+	mu              sync.Mutex
+	assets          map[string]nativeStreamAsset
+	referer         string
+	key             []byte
+	ctx             context.Context
+	cancel          context.CancelFunc
+	lastUsed        time.Time
+	diagnosticID    string
+	cencKey         []byte
+	cencAuto        bool
+	cencMu          sync.Mutex
+	cenc            *cencLayout
+	cencPrefix      []byte
+	cencPrefixTotal int64
 }
 
 type nativeStreamServer struct {
@@ -243,7 +262,7 @@ func (stream *nativeStreamServer) nativeOpen(source string, media ProviderMedia)
 
 func (stream *nativeStreamServer) nativeCancel(session *nativeStreamSession, reason string) {
 	if reason != "release" {
-		stream.nativeLog(nativeStreamDiagnostic{session: session.diagnosticID}, "session_cancel", "", "reason="+reason, 0, "")
+		stream.nativeLog(nativeStreamDiagnostic{session: session.diagnosticID, source: session.source}, "session_cancel", "", "reason="+reason, 0, "")
 	}
 	session.cancel()
 }
@@ -287,23 +306,24 @@ func (stream *nativeStreamServer) nativeRewrite(token string, session *nativeStr
 	if stream.downloader.filterHLSAdsEnabled() {
 		body = FilterHLSAds(body, base)
 	}
-	var output []string
+	parsedBase, baseErr := url.Parse(base)
+	lines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
+	output := make([]string, 0, len(lines))
 	nextPlaylist := false
-	for _, line := range strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n") {
+	for _, line := range lines {
 		text := strings.TrimSpace(line)
 		rewrite := func(reference string, key bool, contentType string) string {
 			if strings.HasPrefix(reference, "data:") {
 				return reference
 			}
-			parsed, err := url.Parse(base)
-			if err != nil {
+			if baseErr != nil {
 				return ""
 			}
 			relative, err := url.Parse(reference)
 			if err != nil {
 				return ""
 			}
-			address := parsed.ResolveReference(relative).String()
+			address := parsedBase.ResolveReference(relative).String()
 			if !IsProviderHTTPMediaURL(address) {
 				return ""
 			}
@@ -388,7 +408,7 @@ func (stream *nativeStreamServer) nativeServe(writer http.ResponseWriter, reques
 	session.mu.Lock()
 	asset, found := session.assets[parts[1]]
 	session.mu.Unlock()
-	info := nativeStreamDiagnostic{session: session.diagnosticID, asset: asset.kind}
+	info := nativeStreamDiagnostic{session: session.diagnosticID, asset: asset.kind, source: session.source}
 	if !found {
 		stream.nativeLog(info, "asset_missing", "", "", 0, "")
 		http.NotFound(writer, request)
@@ -461,6 +481,20 @@ func (stream *nativeStreamServer) nativeServe(writer http.ResponseWriter, reques
 		finalURL = response.Request.URL
 	}
 	contentIsMP4 := strings.Contains(contentType, "video/mp4")
+	if contentIsMP4 && request.Header.Get("Range") != "" {
+		for _, name := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
+			if value := response.Header.Get(name); value != "" {
+				writer.Header().Set(name, value)
+			}
+		}
+		writer.WriteHeader(response.StatusCode)
+		if request.Method == http.MethodGet {
+			buf := getStreamCopyBuffer()
+			defer putStreamCopyBuffer(buf)
+			_, _ = io.CopyBuffer(streamWriterOnly{writer}, streamReaderOnly{response.Body}, buf[:])
+		}
+		return
+	}
 	playlist := strings.Contains(contentType, "mpegurl") ||
 		(strings.HasSuffix(strings.ToLower(finalURL.Path), ".m3u8") && !contentIsMP4)
 	reader := bufio.NewReader(response.Body)
@@ -508,6 +542,8 @@ func (stream *nativeStreamServer) nativeServe(writer http.ResponseWriter, reques
 	}
 	writer.WriteHeader(response.StatusCode)
 	if request.Method == http.MethodGet {
-		_, _ = io.Copy(writer, reader)
+		buf := getStreamCopyBuffer()
+		defer putStreamCopyBuffer(buf)
+		_, _ = io.CopyBuffer(streamWriterOnly{writer}, streamReaderOnly{reader}, buf[:])
 	}
 }

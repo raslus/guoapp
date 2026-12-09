@@ -14,6 +14,9 @@ import 'support/fake_player.dart';
 import 'support/fakes.dart';
 
 class _PlaybackRepository extends FakeRepository {
+  _PlaybackRepository({this.planBuilder});
+
+  final PlaybackPlan Function(int episode, int session, int route)? planBuilder;
   final resolved = <({int episode, int quality})>[];
   final released = <String>[];
   final preloaded = <int>[];
@@ -22,8 +25,11 @@ class _PlaybackRepository extends FakeRepository {
   AppFailure? preloadFailure;
   var _sessions = 0;
 
-  PlaybackPlan _plan({int route = 0}) {
+  PlaybackPlan _plan({int episode = 0, int route = 0}) {
     _sessions++;
+    if (planBuilder case final build?) {
+      return build(episode, _sessions, route);
+    }
     return PlaybackPlan(
       url: 'https://media.test/$_sessions.m3u8',
       decryptedUrl: 'https://media.test/$_sessions.m3u8?decrypt=1',
@@ -43,7 +49,7 @@ class _PlaybackRepository extends FakeRepository {
   }) async {
     resolved.add((episode: episode.number, quality: quality));
     if (resolveFailure.isNotEmpty) throw AppFailure(resolveFailure);
-    return _plan();
+    return _plan(episode: episode.number);
   }
 
   @override
@@ -61,7 +67,7 @@ class _PlaybackRepository extends FakeRepository {
   }) async {
     preloaded.add(episode.number);
     if (preloadFailure case final failure?) throw failure;
-    return _plan();
+    return _plan(episode: episode.number);
   }
 
   @override
@@ -77,6 +83,68 @@ class _SlowDisposalPlayer extends FakePlayer {
   Future<void> dispose() async {
     await readyToDispose.future;
     await super.dispose();
+  }
+}
+
+class _BufferPlayer extends FakePlayer {
+  final _buffer = StreamController<Duration>.broadcast(sync: true);
+  final _playing = StreamController<bool>.broadcast(sync: true);
+  final _completed = StreamController<bool>.broadcast(sync: true);
+  final _position = StreamController<Duration>.broadcast(sync: true);
+  final _duration = StreamController<Duration>.broadcast(sync: true);
+  final _error = StreamController<String>.broadcast(sync: true);
+  final _buffering = StreamController<bool>.broadcast(sync: true);
+
+  late final PlayerStream _stream = PlayerStream(
+    const Stream.empty(),
+    _playing.stream,
+    _completed.stream,
+    _position.stream,
+    _duration.stream,
+    const Stream.empty(),
+    const Stream.empty(),
+    const Stream.empty(),
+    _buffering.stream,
+    const Stream.empty(),
+    _buffer.stream,
+    const Stream.empty(),
+    const Stream.empty(),
+    const Stream.empty(),
+    const Stream.empty(),
+    const Stream.empty(),
+    const Stream.empty(),
+    const Stream.empty(),
+    const Stream.empty(),
+    const Stream.empty(),
+    const Stream.empty(),
+    const Stream.empty(),
+    const Stream.empty(),
+    const Stream.empty(),
+    _error.stream,
+  );
+
+  @override
+  PlayerStream get stream => _stream;
+
+  void emitBuffer(Duration buffer) {
+    state = state.copyWith(buffer: buffer);
+    _buffer.add(buffer);
+  }
+
+  @override
+  void progress(Duration position, {Duration? duration}) {
+    state = state.copyWith(
+      position: position,
+      duration: duration ?? state.duration,
+    );
+    if (duration != null) _duration.add(duration);
+    _position.add(position);
+  }
+
+  @override
+  Future<void> open(Playable playable, {bool play = true}) async {
+    await super.open(playable, play: play);
+    _playing.add(play);
   }
 }
 
@@ -330,7 +398,7 @@ void main() {
   });
 
   test(
-    'macOS exit waits for a closing session and disposes an open session',
+    'macOS and Linux exit waits for a closing session and disposes an open session',
     () async {
       final repository = _PlaybackRepository();
       final store = await openStore();
@@ -357,7 +425,7 @@ void main() {
       }
       expect(standby.disposed, isTrue);
     },
-    skip: !Platform.isMacOS,
+    skip: !Platform.isMacOS && !Platform.isLinux,
   );
 
   test('video size sets the aspect ratio', () async {
@@ -1011,6 +1079,238 @@ void main() {
       await session.saveProgress();
       expect(session.currentPosition, 5);
       expect(store.watched(_show.id)!.position, 5);
+    },
+  );
+
+  test(
+    'local episodes reuse seamless queue transitions without buffer ahead or loading flicker',
+    () async {
+      final repository = _PlaybackRepository(
+        planBuilder: (episode, session, _) => PlaybackPlan(
+          url: '/downloads/ep$episode.mp4',
+          decryptedUrl: episode == 2
+              ? 'http://127.0.0.1:8080/local-cenc-$episode'
+              : '',
+          session: 'local-$session',
+          local: true,
+          quality: 1080,
+        ),
+      );
+      final store = await openStore();
+      final platform = FakeSeamlessPlatform();
+      final player = FakePlayer()..platform = platform;
+      final session = PlaybackSession(
+        repository: repository,
+        store: store,
+        detail: dramaDetail(_show, count: 3),
+        player: player,
+        index: 0,
+      );
+      addTearDown(() async {
+        session.dispose();
+        await pumpEventQueue();
+      });
+      await pumpEventQueue();
+
+      var sawLoading = false;
+      session.addListener(() {
+        if (session.loading) sawLoading = true;
+      });
+
+      expect(session.local, isTrue);
+      expect(player.opened.single.uri, '/downloads/ep1.mp4');
+
+      player.buffer(true);
+      player.progress(_seconds(60), duration: _seconds(100));
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      await pumpEventQueue();
+      expect(repository.preloaded, isEmpty);
+
+      player.buffer(false);
+      player.progress(_seconds(98), duration: _seconds(100));
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      await pumpEventQueue();
+
+      expect(repository.preloaded, [2]);
+      expect(platform.queued, hasLength(1));
+      expect(platform.queued.single.url, 'http://127.0.0.1:8080/local-cenc-2');
+      final firstTag = platform.queued.single.tag;
+
+      platform.emitTransition(firstTag, auto: true);
+      await pumpEventQueue();
+
+      expect(session.index, 1);
+      expect(session.local, isTrue);
+      expect(session.ready, isTrue);
+      expect(sawLoading, isFalse);
+      expect(player.opened, hasLength(1));
+      expect(repository.released, contains('local-1'));
+
+      player.progress(_seconds(60), duration: _seconds(100));
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      await pumpEventQueue();
+
+      expect(repository.preloaded, [2, 3]);
+      expect(platform.queued.last.url, '/downloads/ep3.mp4');
+
+      await session.next();
+      await pumpEventQueue();
+
+      expect(platform.advanceCalls, 1);
+      expect(session.index, 2);
+      expect(session.ready, isTrue);
+      expect(sawLoading, isFalse);
+      expect(player.opened, hasLength(1));
+      expect(repository.released, contains('local-2'));
+    },
+  );
+
+  test(
+    'local episodes preopen on standby player without buffer ahead and swap cleanly',
+    () async {
+      final repository = _PlaybackRepository(
+        planBuilder: (episode, session, _) => PlaybackPlan(
+          url: '/downloads/ep$episode.mp4',
+          session: 'local-$session',
+          local: true,
+          quality: 1080,
+        ),
+      );
+      final store = await openStore();
+      final standby = FakePlayer();
+      final (session, player) = await _open(
+        repository,
+        store,
+        standby: standby,
+      );
+
+      var sawLoading = false;
+      session.addListener(() {
+        if (session.loading) sawLoading = true;
+      });
+
+      player.progress(_seconds(60), duration: _seconds(100));
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      await pumpEventQueue();
+
+      expect(repository.preloaded, [2]);
+      expect(session.standbyIndex, 1);
+      expect(standby.opened.single.uri, '/downloads/ep2.mp4');
+
+      player.finish();
+      await pumpEventQueue();
+
+      expect(session.index, 1);
+      expect(identical(session.player, standby), isTrue);
+      expect(standby.state.playing, isTrue);
+      expect(sawLoading, isFalse);
+      expect(repository.resolved, hasLength(1));
+      expect(repository.released, contains('local-1'));
+    },
+  );
+
+  test(
+    'local episode on single player preloads next episode without buffer ahead',
+    () async {
+      final repository = _PlaybackRepository(
+        planBuilder: (episode, session, _) => PlaybackPlan(
+          url: '/downloads/ep$episode.mp4',
+          session: 'local-$session',
+          local: true,
+          quality: 1080,
+        ),
+      );
+      final store = await openStore();
+      final (session, player) = await _open(repository, store);
+
+      player.progress(_seconds(60), duration: _seconds(100));
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      await pumpEventQueue();
+
+      expect(repository.preloaded, [2]);
+
+      await session.next();
+      expect(session.index, 1);
+      expect(repository.resolved, hasLength(1));
+      expect(player.opened.last.uri, '/downloads/ep2.mp4');
+    },
+  );
+
+  test(
+    'health timer runs only during active foreground playback',
+    () async {
+      final repository = _PlaybackRepository();
+      final store = await openStore();
+      final (session, player) = await _open(repository, store, index: 2);
+
+      expect(session.healthTimerActive, isTrue);
+
+      session.togglePlayback();
+      expect(session.healthTimerActive, isFalse);
+
+      session.togglePlayback();
+      expect(session.healthTimerActive, isTrue);
+
+      session.setForeground(false);
+      expect(session.healthTimerActive, isFalse);
+
+      session.setForeground(true);
+      expect(session.healthTimerActive, isFalse);
+
+      session.start(2);
+      expect(session.healthTimerActive, isTrue);
+
+      player.progress(_seconds(100), duration: _seconds(100));
+      player.finish();
+      expect(session.healthTimerActive, isFalse);
+
+      repository.resolveFailure = '播放失败';
+      await session.retryFromStart();
+      expect(session.healthTimerActive, isFalse);
+
+      _close(session);
+      await pumpEventQueue();
+      expect(session.healthTimerActive, isFalse);
+    },
+  );
+
+  test(
+    'buffer updates trigger preload without re-syncing danmaku',
+    () async {
+      final repository = _PlaybackRepository(
+        planBuilder: (episode, session, _) => PlaybackPlan(
+          url: 'https://media.test/$session.m3u8',
+          session: 'session-$session',
+          danmakuId: 'dm-$episode',
+        ),
+      );
+      final store = await openStore();
+      final player = _BufferPlayer();
+      final session = PlaybackSession(
+        repository: repository,
+        store: store,
+        detail: dramaDetail(_show, count: 3),
+        player: player,
+        index: 0,
+      );
+      addTearDown(() {
+        if (_closed.add(session)) session.dispose();
+      });
+      await pumpEventQueue();
+
+      player.progress(_seconds(60), duration: _seconds(100));
+      await pumpEventQueue();
+      expect(repository.preloaded, isEmpty);
+
+      var danmakuNotifications = 0;
+      session.danmaku.addListener(() => danmakuNotifications++);
+
+      player.emitBuffer(_seconds(75));
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      await pumpEventQueue();
+
+      expect(repository.preloaded, [2]);
+      expect(danmakuNotifications, 0);
     },
   );
 }

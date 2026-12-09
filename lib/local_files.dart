@@ -18,18 +18,32 @@ class LocalFiles {
   File _file(Directory directory, String name) =>
       File(path.join(directory.path, name));
 
-  Future<bool> _complete(Directory directory) async =>
-      await _file(directory, marker).exists() ||
-      await File('${_file(directory, marker).path}.bak').exists();
+  Future<bool> _complete(Directory directory) async {
+    final primary = _file(directory, marker);
+    if (await primary.exists()) return true;
+    return File('${primary.path}.bak').exists();
+  }
 
   Future<bool> exists() async {
-    if (!await _complete(root)) {
-      for (final candidate in [_staging, _retired]) {
-        if (!await _complete(candidate)) continue;
-        if (await root.exists()) await root.delete(recursive: true);
-        await candidate.rename(root.path);
-        break;
-      }
+    final checks = await Future.wait<bool>([
+      _complete(root),
+      _staging.exists(),
+      _retired.exists(),
+    ]);
+    final ready = checks[0];
+    final hasStaging = checks[1];
+    final hasRetired = checks[2];
+    if (ready) {
+      if (hasStaging) await _staging.delete(recursive: true);
+      if (hasRetired) await _retired.delete(recursive: true);
+      return true;
+    }
+    if (hasStaging && await _complete(_staging)) {
+      if (await root.exists()) await root.delete(recursive: true);
+      await _staging.rename(root.path);
+    } else if (hasRetired && await _complete(_retired)) {
+      if (await root.exists()) await root.delete(recursive: true);
+      await _retired.rename(root.path);
     }
     for (final leftover in [_staging, _retired]) {
       if (await leftover.exists()) await leftover.delete(recursive: true);
@@ -66,19 +80,37 @@ class LocalFiles {
 
   Future<List<int>> load(File file) => file.readAsBytes();
 
-  Future<void> persist(File file, String content) =>
-      file.writeAsString(content, flush: true);
+  bool _flushOnWrite = true;
 
-  Future<void> _write(Directory directory, String name, Object? value) async {
+  Future<void> persist(File file, String content, {bool flush = true}) =>
+      file.writeAsString(content, flush: flush);
+
+  Future<void> _write(
+    Directory directory,
+    String name,
+    Object? value, {
+    bool flush = true,
+  }) async {
     final file = _file(directory, name);
     await file.parent.create(recursive: true);
     final temp = File('${file.path}.tmp');
-    await persist(temp, jsonEncode(value));
+    await persist(temp, jsonEncode(value), flush: flush);
     if (await file.exists()) await file.rename('${file.path}.bak');
     await temp.rename(file.path);
   }
 
-  Future<void> write(String name, Object? value) => _write(root, name, value);
+  Future<void> write(String name, Object? value) =>
+      _write(root, name, value, flush: _flushOnWrite);
+
+  Future<void> writeUnflushed(String name, Object? value) {
+    final previous = _flushOnWrite;
+    _flushOnWrite = false;
+    try {
+      return write(name, value);
+    } finally {
+      _flushOnWrite = previous;
+    }
+  }
 
   Future<void> replaceAll(Map<String, Object?> files) async {
     if (await _staging.exists()) await _staging.delete(recursive: true);

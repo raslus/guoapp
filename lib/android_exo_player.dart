@@ -49,6 +49,7 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
   final bool software;
   final bool lowMemory;
   final ValueNotifier<int?> textureId = ValueNotifier<int?>(null);
+  final ValueNotifier<int?> surfaceViewId = ValueNotifier<int?>(null);
   final ValueNotifier<Rect> videoCrop = ValueNotifier<Rect>(
     const Rect.fromLTRB(0, 0, 1, 1),
   );
@@ -56,9 +57,40 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
       StreamController<({String tag, bool auto})>.broadcast();
 
   int? _id;
+  bool _useSurfaceView = false;
   bool _disposed = false;
   bool _ready = false;
   Object? _initError;
+  int _progressConsumers = 0;
+  int _appliedIntervalMs = 500;
+
+  bool get useSurfaceView => _useSurfaceView;
+
+  void addProgressConsumer() {
+    _progressConsumers++;
+    _syncProgressInterval();
+  }
+
+  void removeProgressConsumer() {
+    if (_progressConsumers > 0) _progressConsumers--;
+    _syncProgressInterval();
+  }
+
+  void _syncProgressInterval() {
+    if (_disposed || !_ready) return;
+    final targetMs = _progressConsumers > 0
+        ? 250
+        : state.rate > 1.5
+        ? 500
+        : 1000;
+    if (targetMs == _appliedIntervalMs) return;
+    _appliedIntervalMs = targetMs;
+    unawaited(
+      setProgressInterval(
+        Duration(milliseconds: targetMs),
+      ).catchError((Object _) {}),
+    );
+  }
 
   @override
   Stream<({String tag, bool auto})> get onQueueTransition =>
@@ -82,14 +114,23 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
         return;
       }
       final id = result?['id'] as int?;
+      final useSurfaceView = result?['useSurfaceView'] == true;
       final texture = (result?['textureId'] as num?)?.toInt();
-      if (id == null || texture == null) {
+      if (id == null || (!useSurfaceView && texture == null)) {
         throw StateError(tr('无法初始化 ExoPlayer'));
       }
       _id = id;
+      _useSurfaceView = useSurfaceView;
       _instances[id] = this;
-      textureId.value = texture;
+      if (useSurfaceView) {
+        textureId.value = null;
+        surfaceViewId.value = id;
+      } else {
+        surfaceViewId.value = null;
+        textureId.value = texture;
+      }
       _ready = true;
+      _syncProgressInterval();
       if (!completer.isCompleted) completer.complete();
       configuration.ready?.call();
     } catch (error, stack) {
@@ -154,28 +195,36 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
           milliseconds: (event['durationMs'] as num? ?? 0).toInt(),
         );
         final durationChanged = duration != state.duration;
+        final bufferChanged = buffer != state.buffer;
+        final positionChanged = position != state.position;
+        if (!durationChanged && !bufferChanged && !positionChanged) return;
         state = state.copyWith(
           position: position,
           buffer: buffer,
           duration: duration,
         );
         if (durationChanged) durationController.add(duration);
-        bufferController.add(buffer);
-        positionController.add(position);
+        if (bufferChanged) bufferController.add(buffer);
+        if (positionChanged) positionController.add(position);
       case 'playbackState':
         final buffering = event['buffering'] == true;
         final completed = event['completed'] == true;
         final playing = event['playing'] == true;
+        final bufferingChanged = buffering != state.buffering;
+        final completedChanged = completed != state.completed;
+        final playingChanged = playing != state.playing;
+        if (!bufferingChanged && !completedChanged && !playingChanged) return;
         state = state.copyWith(
           buffering: buffering,
           completed: completed,
           playing: playing,
         );
-        bufferingController.add(buffering);
-        playingController.add(playing);
-        completedController.add(completed);
+        if (bufferingChanged) bufferingController.add(buffering);
+        if (playingChanged) playingController.add(playing);
+        if (completedChanged) completedController.add(completed);
       case 'playing':
         final playing = event['playing'] == true;
+        if (playing == state.playing) return;
         state = state.copyWith(playing: playing);
         playingController.add(playing);
       case 'videoCrop':
@@ -230,10 +279,13 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
         tracksController.add(tracks);
       case 'rate':
         final rate = (event['rate'] as num? ?? 1.0).toDouble();
+        if (rate == state.rate) return;
         state = state.copyWith(rate: rate);
         rateController.add(rate);
+        _syncProgressInterval();
       case 'volume':
         final volume = (event['volume'] as num? ?? 100.0).toDouble();
+        if (volume == state.volume) return;
         state = state.copyWith(volume: volume);
         volumeController.add(volume);
       case 'transition':
@@ -334,6 +386,15 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
     return _channel.invokeMapMethod<String, Object?>('diagnostics', {'id': id});
   }
 
+  Future<void> setProgressInterval(Duration interval) async {
+    final id = await _requireId();
+    if (id == null) return;
+    await _channel.invokeMethod<void>('setProgressInterval', {
+      'id': id,
+      'intervalMs': interval.inMilliseconds,
+    });
+  }
+
   @override
   Future<void> play() async {
     final id = await _requireId();
@@ -424,6 +485,8 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
         await _channel.invokeMethod<void>('dispose', {'id': id});
       } catch (_) {}
     }
+    _useSurfaceView = false;
+    surfaceViewId.value = null;
     textureId.value = null;
     videoCrop.value = const Rect.fromLTRB(0, 0, 1, 1);
     await _transitionController.close();

@@ -3,13 +3,13 @@ package core
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -41,11 +41,14 @@ type HTTPRequest struct {
 	Limit   int64
 	Timeout time.Duration
 
-	AcceptJSONStatus []int
-	FollowRedirects  bool
-	AnyStatus        bool
-	Direct           bool
-	Ticket           uint64
+	AcceptJSONStatus  []int
+	FollowRedirects   bool
+	NoRedirect        bool
+	AnyStatus         bool
+	Direct            bool
+	PublicNetworkOnly bool
+	Ticket            uint64
+	ValidateRedirect  func(*http.Request, []*http.Request) error
 }
 
 type HTTPResponse struct {
@@ -78,6 +81,9 @@ func (d *Downloader) ResolveRedirect(ctx context.Context, raw string) (string, e
 		if err != nil {
 			if response != nil && response.Body != nil {
 				response.Body.Close()
+			}
+			if shouldResetOnTransportError(ctx, err) {
+				d.resetClientConnections(&client)
 			}
 			return "", err
 		}
@@ -173,6 +179,13 @@ func (d *Downloader) FetchPlaylist(ctx context.Context, address, referer string,
 }
 
 func (d *Downloader) Fetch(ctx context.Context, input HTTPRequest) (HTTPResponse, error) {
+	if input.Ticket != 0 {
+		release, reserved := d.takeReservation(input.Ticket)
+		if !reserved {
+			return HTTPResponse{}, errors.New("站源请求名额已失效")
+		}
+		defer release()
+	}
 	limit, timeout := input.Limit, input.Timeout
 	if limit <= 0 {
 		limit = 4 << 20
@@ -185,6 +198,9 @@ func (d *Downloader) Fetch(ctx context.Context, input HTTPRequest) (HTTPResponse
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
+	if input.PublicNetworkOnly {
+		ctx = withPublicNetworkOnly(ctx)
+	}
 	var payload io.Reader
 	if input.Body != nil {
 		payload = bytes.NewReader(input.Body)
@@ -196,13 +212,7 @@ func (d *Downloader) Fetch(ctx context.Context, input HTTPRequest) (HTTPResponse
 	for name, value := range input.Header {
 		request.Header.Set(name, value)
 	}
-	if input.Ticket != 0 {
-		release, reserved := d.takeReservation(input.Ticket)
-		if !reserved {
-			return HTTPResponse{}, errors.New("站源请求名额已失效")
-		}
-		defer release()
-	} else if d.limiter != nil {
+	if input.Ticket == 0 && d.limiter != nil {
 		release, err := d.limiter.acquire(ctx, request)
 		if err != nil {
 			return HTTPResponse{}, err
@@ -214,7 +224,13 @@ func (d *Downloader) Fetch(ctx context.Context, input HTTPRequest) (HTTPResponse
 		base = d.directClient()
 	}
 	transport := *base
-	if !input.FollowRedirects {
+	switch {
+	case input.NoRedirect:
+		transport.Jar = nil
+		transport.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	case !input.FollowRedirects:
 		origin := ProviderMediaOrigin(request.URL)
 		transport.Jar = nil
 		previousRedirect := transport.CheckRedirect
@@ -227,13 +243,31 @@ func (d *Downloader) Fetch(ctx context.Context, input HTTPRequest) (HTTPResponse
 			}
 			return nil
 		}
+	case input.ValidateRedirect != nil:
+		previousRedirect := transport.CheckRedirect
+		transport.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+			stripSensitiveCrossHostHeaders(next, via)
+			if err := input.ValidateRedirect(next, via); err != nil {
+				return err
+			}
+			if previousRedirect != nil {
+				return previousRedirect(next, via)
+			}
+			return nil
+		}
 	}
 	response, err := transport.Do(request)
 	if err != nil {
+		if shouldResetOnTransportError(ctx, err) {
+			d.resetClientConnections(base)
+		}
 		return HTTPResponse{}, fmt.Errorf("%s连接失败：%w", input.Label, PublicError(err))
 	}
 	defer response.Body.Close()
 	data, readErr := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	if readErr != nil && shouldResetOnTransportError(ctx, readErr) {
+		d.resetClientConnections(base)
+	}
 	oversized := readErr != nil || int64(len(data)) > limit
 	blocked := catalogResponseBlockReason(response, data) != ""
 	result := HTTPResponse{Status: response.StatusCode, Header: response.Header.Clone(), Blocked: blocked, URL: request.URL.String()}
@@ -249,7 +283,8 @@ func (d *Downloader) Fetch(ctx context.Context, input HTTPRequest) (HTTPResponse
 	if d.limiter != nil {
 		d.limiter.observe(request, response)
 	}
-	if !input.AnyStatus && (response.StatusCode < 200 || response.StatusCode >= 300 || blocked) {
+	isRedirect := input.NoRedirect && response.StatusCode >= 300 && response.StatusCode < 400
+	if !input.AnyStatus && !isRedirect && (response.StatusCode < 200 || response.StatusCode >= 300 || blocked) {
 		return result, d.catalogResponseError(request, response, data)
 	}
 	if oversized {
@@ -304,32 +339,39 @@ func (d *Downloader) SaveState(name string, data []byte) error {
 	return nativeDownloadWrite(path, data)
 }
 
+type reservation struct {
+	release func()
+	timer   *time.Timer
+	stop    func() bool
+}
+
 func (d *Downloader) directClient() *http.Client {
-	d.directOnce.Do(func() {
-		if d.client != nil && d.client.Transport != nil {
-			if _, production := d.client.Transport.(*huangguoBrowserTransport); !production {
-				d.direct = &http.Client{Transport: d.client.Transport}
-				return
+	d.directMu.Lock()
+	defer d.directMu.Unlock()
+	if d.direct != nil {
+		return d.direct
+	}
+	if d.client != nil && d.client.Transport != nil {
+		if _, production := d.client.Transport.(*huangguoBrowserTransport); !production {
+			d.direct = &http.Client{Transport: d.client.Transport, Timeout: 45 * time.Second}
+			return d.direct
+		}
+	}
+	var proxy func(*http.Request) (*url.URL, error)
+	if d.proxyRouter != nil {
+		proxy = d.proxyRouter.proxy
+	}
+	transport := newCoreTransport(proxy, d.cfg.InsecureTLS)
+	d.direct = &http.Client{
+		Transport: transport,
+		Timeout:   45 * time.Second,
+		CheckRedirect: func(request *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("站源接口重定向次数过多")
 			}
-		}
-		transport := http.DefaultTransport.(*http.Transport).Clone()
-		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-		if d.cfg.InsecureTLS {
-			transport.TLSClientConfig.InsecureSkipVerify = true
-		}
-		if d.proxyRouter != nil {
-			transport.Proxy = d.proxyRouter.proxy
-		}
-		d.direct = &http.Client{
-			Transport: transport,
-			CheckRedirect: func(request *http.Request, via []*http.Request) error {
-				if len(via) >= 10 {
-					return errors.New("站源接口重定向次数过多")
-				}
-				return nil
-			},
-		}
-	})
+			return nil
+		},
+	}
 	return d.direct
 }
 
@@ -361,24 +403,54 @@ func (d *Downloader) Reserve(ctx context.Context, address, lane string) (uint64,
 	d.reserveNext++
 	ticket := d.reserveNext
 	if d.reservations == nil {
-		d.reservations = map[uint64]func(){}
+		d.reservations = map[uint64]reservation{}
 	}
-	d.reservations[ticket] = release
+	d.reservations[ticket] = reservation{release: release}
 	d.reserveMu.Unlock()
-	time.AfterFunc(reservationLifetime, func() {
-		if release, reserved := d.takeReservation(ticket); reserved {
-			release()
-		}
-	})
+
+	expire := func() {
+		d.ReleaseReservation(ticket)
+	}
+	timer := time.AfterFunc(reservationLifetime, expire)
+	stop := context.AfterFunc(ctx, expire)
+
+	d.reserveMu.Lock()
+	if current, exists := d.reservations[ticket]; exists {
+		current.timer = timer
+		current.stop = stop
+		d.reservations[ticket] = current
+	} else {
+		timer.Stop()
+		stop()
+	}
+	d.reserveMu.Unlock()
 	return ticket, nil
+}
+
+func (d *Downloader) ReleaseReservation(ticket uint64) {
+	if ticket == 0 {
+		return
+	}
+	if release, reserved := d.takeReservation(ticket); reserved {
+		release()
+	}
 }
 
 func (d *Downloader) takeReservation(ticket uint64) (func(), bool) {
 	d.reserveMu.Lock()
-	defer d.reserveMu.Unlock()
-	release, reserved := d.reservations[ticket]
+	entry, reserved := d.reservations[ticket]
 	delete(d.reservations, ticket)
-	return release, reserved
+	d.reserveMu.Unlock()
+	if !reserved {
+		return nil, false
+	}
+	if entry.timer != nil {
+		entry.timer.Stop()
+	}
+	if entry.stop != nil {
+		entry.stop()
+	}
+	return entry.release, true
 }
 
 func (d *Downloader) PreferredSite(source string) string {

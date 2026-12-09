@@ -7,6 +7,7 @@ import 'package:media_kit/media_kit.dart';
 
 import '../../app_device.dart';
 import '../../app_language.dart';
+import '../../background_playback.dart';
 import '../../diary_service.dart';
 import '../../local_store.dart';
 import '../../picture_in_picture.dart';
@@ -40,6 +41,9 @@ class _PlaybackPageState extends State<PlaybackPage> {
   MediaQueryData? _media;
   bool _shown = false;
   bool _locked = false;
+  bool _forceDispose = false;
+  bool _televisionCached = false;
+  BackgroundPlaybackController? _backgroundPlayback;
   Player? _bound;
   final _playbackStreams = <StreamSubscription<Object>>[];
 
@@ -54,7 +58,12 @@ class _PlaybackPageState extends State<PlaybackPage> {
   @override
   void initState() {
     super.initState();
+    _session.setDocked(false);
+    _session.setForeground(
+      playerVisible(WidgetsBinding.instance.lifecycleState),
+    );
     _session.addListener(_changed);
+    widget.store.addListener(_sync);
     _padFullscreen.addListener(_padFullscreenChanged);
     _pip.addListener(_pipChanged);
     _pip.onAction = _action;
@@ -65,8 +74,26 @@ class _PlaybackPageState extends State<PlaybackPage> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _backgroundPlayback = AppScope.of(context).backgroundPlayback;
+    _televisionCached = _television;
+  }
+
+  @override
+  void didUpdateWidget(covariant PlaybackPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.store != widget.store) {
+      oldWidget.store.removeListener(_sync);
+      widget.store.addListener(_sync);
+      _sync();
+    }
+  }
+
+  @override
   void dispose() {
     _session.removeListener(_changed);
+    widget.store.removeListener(_sync);
     _pip.removeListener(_pipChanged);
     if (_pip.onAction == _action) _pip.onAction = null;
     if (_pip.onDiagnostic == _recordPiPDiagnostic) _pip.onDiagnostic = null;
@@ -78,7 +105,20 @@ class _PlaybackPageState extends State<PlaybackPage> {
     if (_padFullscreen.value) _applyPadFullscreen(false);
     _padFullscreen.dispose();
     unawaited(AppDevice.resetBrightness());
-    widget.handle.dispose();
+    final canDock =
+        !_forceDispose &&
+        !_televisionCached &&
+        widget.store.playbackPreferences.keepPlayingOnExit &&
+        _session.usable &&
+        !widget.store.locked &&
+        !_session.paused &&
+        _session.error == null &&
+        _backgroundPlayback != null;
+    if (canDock) {
+      _backgroundPlayback!.dock(widget.handle, deferNotify: true);
+    } else {
+      widget.handle.dispose();
+    }
     super.dispose();
   }
 
@@ -141,7 +181,9 @@ class _PlaybackPageState extends State<PlaybackPage> {
     if (!mounted) return;
     final session = _session;
     final state = session.player.state;
+    final playing = !session.paused && session.error == null;
     final autoEnter =
+        playing &&
         state.playing &&
         !_television &&
         !session.audio &&
@@ -150,7 +192,6 @@ class _PlaybackPageState extends State<PlaybackPage> {
       final opened = session.videoOpened;
       final hasVideo =
           !session.audio && (opened && session.aspectKnown || _pip.active);
-      final playing = !session.paused && session.error == null;
       _pip.updateIOS(
         hasVideo
             ? (
@@ -190,10 +231,14 @@ class _PlaybackPageState extends State<PlaybackPage> {
   }
 
   void _recordPiPDiagnostic(String message) {
+    if (_session.incognito) return;
     DiaryService.add('[PiP] $message');
     unawaited(
       _session.repository
-          .recordVideoDiagnostic('PiP $message')
+          .recordVideoDiagnostic(
+            'PiP $message',
+            source: _session.detail.drama.source,
+          )
           .catchError((Object _) {}),
     );
   }
@@ -298,6 +343,7 @@ class _PlaybackPageState extends State<PlaybackPage> {
   }
 
   Future<void> _close() async {
+    _forceDispose = true;
     await _restore();
     if (mounted) Navigator.pop(context);
   }
